@@ -20,10 +20,10 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/dev/fuxi_perf.c			standard
 diff --git a/bsd/dev/nezha_touch.c b/bsd/dev/nezha_touch.c
 new file mode 100644
-index 0000000..3601f52
+index 0000000..cba0897
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,916 @@
+@@ -0,0 +1,975 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -259,33 +259,6 @@ index 0000000..3601f52
 +	} while (1);
 +}
 +
-+/* CRC-16/CCITT (v1) and CRC-6 (v2), from SYNA-TouchSW tcm-v1 (GPL-2.0). */
-+static uint16_t
-+nz_crc16(const uint8_t *d, size_t n)
-+{
-+	uint16_t crc = 0xffff;
-+	for (size_t i = 0; i < n; i++) {
-+		crc ^= (uint16_t)d[i] << 8;
-+		for (int b = 0; b < 8; b++) {
-+			crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
-+		}
-+	}
-+	return crc;
-+}
-+
-+static uint8_t
-+nz_crc6(const uint8_t *d, size_t n)
-+{
-+	uint8_t crc = 0x3fu;
-+	for (size_t i = 0; i < n; i++) {
-+		crc ^= d[i];
-+		for (int b = 0; b < 8; b++) {
-+			crc = (crc & 0x20) ? (uint8_t)((crc << 1) ^ 0x03) : (uint8_t)(crc << 1);
-+		}
-+	}
-+	return crc & 0x3f;
-+}
-+
 +static uint32_t
 +nz_get_le32(const uint8_t *p)
 +{
@@ -293,19 +266,36 @@ index 0000000..3601f52
 +	    ((uint32_t)p[3] << 24);
 +}
 +
-+/* ---- GPIO on the TLMM ---- */
++/* ---- GPIO on the TLMM (pt_gpio in pandora_touch.c: same CTL layout) ---- */
++
++/* CTL: pull [1:0] (1 down, 3 up), func [5:2], drive [8:6] = mA/2-1, OE [9],
++ * EGPIO_PRESENT [11], EGPIO_ENABLE [12] (set: the pin stays with the TLMM). */
++static void
++nz_gpio(unsigned pin, unsigned func, unsigned pull, unsigned ma, int out)
++{
++	uint32_t ctl;
++
++	if (out >= 0) {
++		nz_wr(nz.tlmm, TLMM_IO(pin), out ? 2u : 0u);
++	}
++	ctl = nz_rd(nz.tlmm, TLMM_CFG(pin)) & ~0x3ffu;
++	ctl |= pull | (func << 2) | (((ma / 2) - 1) << 6) | (out >= 0 ? 0x200u : 0u);
++	if (ctl & (1u << 11)) {
++		ctl |= 1u << 12;
++	}
++	nz_wr(nz.tlmm, TLMM_CFG(pin), ctl);
++}
 +
 +static void
 +nz_gpio_dir_out(unsigned pin, int level)
 +{
-+	nz_wr(nz.tlmm, TLMM_IO(pin), level ? 1u : 0u);
-+	nz_wr(nz.tlmm, TLMM_CFG(pin), (1u << 9) | TLMM_FUNC_GPIO);   /* OE | func gpio */
++	nz_gpio(pin, TLMM_FUNC_GPIO, 3 /* pull up */, 2, level ? 1 : 0);
 +}
 +
 +static void
 +nz_gpio_dir_in(unsigned pin)
 +{
-+	nz_wr(nz.tlmm, TLMM_CFG(pin), TLMM_FUNC_GPIO);
++	nz_gpio(pin, TLMM_FUNC_GPIO, 3 /* pull up */, 2, -1);
 +}
 +
 +static int
@@ -550,27 +540,22 @@ index 0000000..3601f52
 +	return nz_wait_cmd(20000);
 +}
 +
-+/* One transaction the way the TCM needs it: write the frame, then clock the answer back. */
-+static int
-+nz_spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
++/* CRC-16/CCITT, MSB first, init 0xffff (same as tc_crc16 in pandora_touch.c). */
++static uint16_t
++nz_crc16(const uint8_t *p, size_t n)
 +{
-+	int error;
++	uint16_t crc = 0xffff;
 +
-+	if (tx) {
-+		error = nz_spi_write(tx, len);
-+		if (error) {
-+			return error;
++	for (size_t i = 0; i < n; i++) {
++		crc ^= (uint16_t)p[i] << 8;
++		for (int b = 0; b < 8; b++) {
++			crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
 +		}
 +	}
-+	if (rx) {
-+		error = nz_spi_read(rx, len);
-+		if (error) {
-+			return error;
-+		}
-+	}
-+	return 0;
++	return crc;
 +}
 +
++/* One transaction the way TCM needs it: clock the write out, then clock the answer in. */
 +static int
 +nz_spi_txrx(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len)
 +{
@@ -585,77 +570,141 @@ index 0000000..3601f52
 +	return nz_spi_read(rx, rx_len);
 +}
 +
-+/* ---- TCM framing ---- */
++/* ---- TCM (TouchComm) over our SPI transport.
++ * The framing is the one pandora_touch.c speaks to the 17 Pro's S3910 (same TouchComm), read
++ * off that driver byte for byte:
++ *   v1 write   [cmd][len_lo][len_hi][payload…][crc16 lo][crc16 hi]   (crc optional)
++ *   v1 header  [0xa5][code][len_lo][len_hi]
++ *   v1 payload [0xa5][0x03 payload continued][payload…][pad 0x5a][crc16]
++ * v2 (CRC-6 headers, sequence bit) is not implemented yet: the 17 Ultra is tried with v1
++ * with CRC, then v1 without, and the identify packet says which one answered. ---- */
 +
-+/* Write one command frame: header(2) + payload + CRC. */
-+static int
-+nz_tcm_write(uint8_t cmd, const uint8_t *payload, uint32_t len)
++#define NZ_TC_MARKER     0xa5u
++#define NZ_TC_PAD        0x5au
++#define NZ_TC_CONTINUED  0x03u
++#define NZ_TC_OK         0x01u
++#define NZ_TC_NO_REPORT  0x04u
++#define NZ_TC_ACK        0x07u
++#define NZ_TC_IDENTIFY   0x10u
++#define NZ_TC_TOUCH      0x11u
++#define NZ_TC_THP_FRAME  0xc0u
++#define NZ_CMD_IDENTIFY  0x02u
++#define NZ_CMD_ENABLE_REPORT 0x05u
++#define NZ_CMD_DISABLE_REPORT 0x06u
++#define NZ_CMD_APP_INFO  0x20u
++#define NZ_CMD_GET_TOUCH_CONFIG 0x25u
++#define NZ_MSG_MAX       1024u
++#define NZ_XFER_MAX      4096u
++
++struct nz_tc_state {
++	uint8_t buf[NZ_XFER_MAX];
++	uint8_t msg[NZ_MSG_MAX];
++	uint32_t msg_len;
++	int crc;                 /* v1: CRC-16 after the payload */
++	unsigned max_rd, max_wr;
++};
++
++static struct nz_tc_state nz_tc;
++
++static void
++nz_tc_hex(const char *what, const uint8_t *p, unsigned n)
 +{
-+	uint32_t n = 0;
-+	nz.wr_buf[n++] = cmd;
-+	nz.wr_buf[n++] = (uint8_t)len;
-+	for (uint32_t i = 0; i < len; i++) {
-+		nz.wr_buf[n++] = payload ? payload[i] : 0;
++	printf("PANDORA NEZHA TOUCH: %s:", what);
++	for (unsigned i = 0; i < n && i < 32; i++) {
++		printf(" %02x", p[i]);
 +	}
-+	if (nz.proto == 2) {
-+		uint8_t crc6 = nz_crc6(nz.wr_buf, n);
-+		nz.wr_buf[n++] = crc6;
-+	} else {
-+		uint16_t crc = nz_crc16(nz.wr_buf, n);
-+		nz.wr_buf[n++] = (uint8_t)(crc & 0xff);
-+		nz.wr_buf[n++] = (uint8_t)(crc >> 8);
++	printf("\n");
++}
++static int
++nz_tcm_write(uint8_t cmd, const uint8_t *pl, uint32_t n)
++{
++	uint8_t b[64];
++	uint32_t size;
++
++	if (n + 5 > sizeof(b)) {
++		return EINVAL;
 +	}
-+	return nz_spi_xfer(nz.wr_buf, NULL, n);
++	b[0] = cmd;
++	b[1] = (uint8_t)n;
++	b[2] = (uint8_t)(n >> 8);
++	if (n) {
++		memcpy(b + 3, pl, n);
++	}
++	size = n + 3;
++	if (nz_tc.crc) {
++		uint16_t c = nz_crc16(b, size);
++
++		b[size++] = (uint8_t)c;
++		b[size++] = (uint8_t)(c >> 8);
++	}
++	return nz_spi_txrx(b, size, NULL, 0);
 +}
 +
-+/*
-+ * Read one message. The controller answers with 0xff while it has nothing, so the
-+ * status byte tells the two apart: 0xff = idle, TCM_STATUS_* = a message.
-+ */
++/* Read the 4-byte header: [0xa5][code][len_lo][len_hi]. */
 +static int
-+nz_tcm_read(uint8_t *out, uint32_t *out_len)
++nz_tcm_header(uint8_t *code, uint32_t *len)
 +{
-+	static const uint8_t ff[TCM_MAX_READ + TCM_HDR_BYTES + TCM_CRC_BYTES] = {
-+		[0 ... sizeof(ff) - 1] = 0xff
-+	};
-+	uint8_t hdr[TCM_HDR_BYTES];
-+	int error = nz_spi_txrx(ff, sizeof(hdr), hdr, sizeof(hdr));
++	static const uint8_t ff[4] = {0xff, 0xff, 0xff, 0xff};
++	uint8_t h[4];
++	int error = nz_spi_txrx(ff, sizeof(h), h, sizeof(h));
++
 +	if (error) {
 +		return error;
 +	}
-+	if (hdr[0] == 0xffu) {
++	if (h[0] != NZ_TC_MARKER) {
++		if (h[0] != 0xffu) {
++			nz_tc_hex("bad header", h, 4);
++		}
 +		return EAGAIN;
 +	}
-+	uint32_t len = hdr[1];
-+	if (len > TCM_MAX_READ - TCM_HDR_BYTES - TCM_CRC_BYTES) {
-+		printf("PANDORA NEZHA TOUCH: absurd length %u for status %#x\n", len, hdr[0]);
-+		return EIO;
-+	}
-+	if (len) {
-+		error = nz_spi_txrx(ff, len, out, len);
-+		if (error) {
-+			return error;
-+		}
-+	}
-+	uint8_t crc[TCM_CRC_BYTES];
-+	error = nz_spi_txrx(ff, nz.proto == 2 ? 1 : 2, crc, nz.proto == 2 ? 1 : 2);
-+	if (error) {
-+		return error;
-+	}
-+	*out_len = len;
++	*code = h[1];
++	*len = (uint32_t)h[2] | ((uint32_t)h[3] << 8);
 +	return 0;
 +}
 +
-+/* A command's answer: the first byte of the payload is the status. */
++/* Read a payload the header announced; the controller prefixes it with its own marker. */
 +static int
-+nz_tcm_command(uint8_t cmd, const uint8_t *payload, uint32_t len, uint8_t *reply,
-+    uint32_t *reply_len)
++nz_tcm_payload(uint32_t len, uint8_t *out)
 +{
-+	for (int attempt = 0; attempt < 40; attempt++) {
-+		nz_tcm_write(cmd, payload, len);
-+		for (int spin = 0; spin < 25; spin++) {
-+			uint32_t got = 0;
-+			int error = nz_tcm_read(reply, &got);
++	uint8_t b[NZ_XFER_MAX];
++	static const uint8_t ff[NZ_XFER_MAX] = {[0 ... NZ_XFER_MAX - 1] = 0xff};
++	uint32_t n;
++	int error;
++
++	if (len > NZ_MSG_MAX || len + 6 > NZ_XFER_MAX) {
++		printf("PANDORA NEZHA TOUCH: length %u too long\n", len);
++		return EIO;
++	}
++	n = 2 + len + 1 + (nz_tc.crc ? 2 : 0);
++	error = nz_spi_txrx(ff, n, b, n);
++	if (error) {
++		return error;
++	}
++	if (b[0] != NZ_TC_MARKER || b[1] != NZ_TC_CONTINUED) {
++		nz_tc_hex("bad continued read", b, n);
++		return EIO;
++	}
++	if (out) {
++		memcpy(out, b + 2, len);
++	}
++	return 0;
++}
++
++/* One command and its answer: 0 on TC_OK, +errno otherwise. The reply lands in nz_tc.msg. */
++static int
++nz_tcm_command(uint8_t cmd, const uint8_t *pl, uint32_t n, uint8_t *resp)
++{
++	for (int attempt = 0; attempt < 3; attempt++) {
++		int error = nz_tcm_write(cmd, pl, n);
++
++		if (error) {
++			return error;
++		}
++		for (int spin = 0; spin < 40; spin++) {
++			uint8_t code = 0;
++			uint32_t len = 0;
++
++			error = nz_tcm_header(&code, &len);
 +			if (error == EAGAIN) {
 +				nz_sleep_us(200);
 +				continue;
@@ -663,95 +712,105 @@ index 0000000..3601f52
 +			if (error) {
 +				return error;
 +			}
-+			if (reply_len) {
-+				*reply_len = got;
++			nz_tc.msg_len = 0;
++			if (code == NZ_TC_CONTINUED) {
++				if ((error = nz_tcm_payload(len, nz_tc.msg))) {
++					return error;
++				}
++				nz_tc.msg_len = len;
 +			}
-+			/* The payload's first byte is the command status. */
-+			if (got > 0 && reply[0] == TCM_STATUS_OK) {
++			if (resp) {
++				*resp = code;
++			}
++			if (code == NZ_TC_OK || code == NZ_TC_ACK) {
 +				return 0;
 +			}
-+			if (got > 0 && reply[0] == TCM_STATUS_PREVIOUS_PENDING) {
-+				break;   /* write it again */
++			if (code == NZ_TC_NO_REPORT) {
++				return 0;
++			}
++			if (code >= NZ_TC_IDENTIFY) {
++				/* A report arrived while we waited for the answer: keep it, ask again. */
++				if (len && code != NZ_TC_CONTINUED) {
++					(void)nz_tcm_payload(len, NULL);
++				}
++				continue;
 +			}
 +		}
 +	}
 +	return ETIMEDOUT;
 +}
 +
-+static int
-+nz_tcm_identify(void)
++/* IDENTIFY layout (tc_identify_parse): version(2) mode(1) part[16] build(4) max_rd(2) max_wr(2) */
++static void
++nz_tcm_identify_parse(void)
 +{
-+	uint8_t reply[TCM_MAX_READ] = {0};
-+	uint32_t len = 0;
-+	int error = nz_tcm_command(TCM_CMD_IDENTIFY, NULL, 0, reply, &len);
-+	if (error) {
-+		printf("PANDORA NEZHA TOUCH: IDENTIFY failed %d (protocol guess %u)\n",
-+		    error, nz.proto);
-+		return error;
++	const uint8_t *m = nz_tc.msg;
++	uint32_t n = nz_tc.msg_len;
++
++	if (n < 26) {
++		nz_tc_hex("identify too short", m, n);
++		return;
 +	}
-+	/* v1 identify: version(2) mode(1) part[16] build[4] max_wr_size(2) */
-+	if (len >= 2) {
-+		printf("PANDORA NEZHA TOUCH: identify version %u.%u mode %#x\n", reply[1], reply[2],
-+		    len > 3 ? reply[3] : 0);
-+	}
-+	if (len >= 25) {
++	{
 +		char part[17];
++
 +		for (int i = 0; i < 16; i++) {
-+			part[i] = (char)reply[4 + i];
++			part[i] = (char)m[3 + i];
 +		}
 +		part[16] = 0;
-+		printf("PANDORA NEZHA TOUCH: part %s build %02x%02x%02x%02x max_wr %u\n", part,
-+		    reply[20], reply[21], reply[22], reply[23],
-+		    (unsigned)(reply[24] | (len > 25 ? reply[25] << 8 : 0)));
++		nz_tc.max_rd = (uint32_t)m[23] | ((uint32_t)m[24] << 8);
++		nz_tc.max_wr = (uint32_t)m[25] | (n > 26 ? ((uint32_t)m[26] << 8) : 0);
++		printf("PANDORA NEZHA TOUCH: identify: TouchComm v1 version %u mode %#x part \"%s\" "
++		    "max_rd %u max_wr %u crc %s\n", m[0], m[2], part, nz_tc.max_rd, nz_tc.max_wr,
++		    nz_tc.crc ? "on" : "off");
 +	}
-+	return 0;
 +}
 +
 +static void
-+nz_tcm_app_info(void)
++nz_tcm_config(void)
 +{
-+	uint8_t reply[TCM_MAX_READ] = {0};
-+	uint32_t len = 0;
-+	if (nz_tcm_command(TCM_CMD_GET_APPLICATION_INFO, NULL, 0, reply, &len) == 0) {
-+		nz.max_x = nz_get_le32(&reply[4]);
-+		nz.max_y = nz_get_le32(&reply[8]);
-+		nz.max_objects = len > 16 ? nz_get_le32(&reply[12]) : TCM_MAX_OBJECTS;
++	uint8_t code = 0;
++
++	if (nz_tcm_command(NZ_CMD_APP_INFO, NULL, 0, &code) == 0 && nz_tc.msg_len >= 16) {
++		nz.max_x = nz_get_le32(nz_tc.msg + 4);
++		nz.max_y = nz_get_le32(nz_tc.msg + 8);
++		nz.max_objects = nz_get_le32(nz_tc.msg + 12);
 +		if (nz.max_objects == 0 || nz.max_objects > TCM_MAX_OBJECTS) {
 +			nz.max_objects = TCM_MAX_OBJECTS;
 +		}
-+		printf("PANDORA NEZHA TOUCH: app info max %ux%u, %u objects\n", nz.max_x, nz.max_y,
++		printf("PANDORA NEZHA TOUCH: app info %ux%u, %u objects\n", nz.max_x, nz.max_y,
 +		    nz.max_objects);
++	} else {
++		printf("PANDORA NEZHA TOUCH: app info failed (code %#x)\n", code);
 +	}
-+}
-+
-+static void
-+nz_tcm_report_config(void)
-+{
-+	uint8_t reply[TCM_MAX_READ] = {0};
-+	uint32_t len = 0;
 +	nz.report_len = TCM_OBJ_BYTES;
-+	if (nz_tcm_command(TCM_CMD_GET_TOUCH_REPORT_CONFIG, NULL, 0, reply, &len) == 0) {
-+		/* The blob lists the objects' sizes; the first u32 after the status counts them. */
-+		uint32_t objects = len > 4 ? nz_get_le32(&reply[4]) : 0;
-+		if (objects > 0 && objects <= TCM_MAX_OBJECTS && len > 8) {
-+			nz.report_len = nz_get_le32(&reply[8]);
-+		}
-+		printf("PANDORA NEZHA TOUCH: report config %u objects, %u bytes each\n", objects,
-+		    nz.report_len);
++	if (nz_tcm_command(NZ_CMD_GET_TOUCH_CONFIG, NULL, 0, &code) == 0) {
++		nz_tc_hex("touch config", nz_tc.msg, nz_tc.msg_len);
 +	}
-+	if (nz.report_len == 0 || nz.report_len > TCM_MAX_READ / TCM_MAX_OBJECTS) {
-+		nz.report_len = TCM_OBJ_BYTES;
++	if (nz_tcm_command(NZ_CMD_ENABLE_REPORT, NULL, 0, &code)) {
++		printf("PANDORA NEZHA TOUCH: enable report failed (code %#x)\n", code);
 +	}
 +}
 +
-+static void
-+nz_enable_report(int on)
++/* After reset: find out whether this controller appends CRC-16 to its frames. */
++static int
++nz_tcm_detect(void)
 +{
-+	uint8_t reply[TCM_MAX_READ] = {0};
-+	uint32_t len = 0;
-+	int error = nz_tcm_command(on ? TCM_CMD_ENABLE_REPORT : TCM_CMD_DISABLE_REPORT, NULL, 0,
-+	    reply, &len);
-+	printf("PANDORA NEZHA TOUCH: %s report -> %d\n", on ? "enable" : "disable", error);
++	for (int crc = 1; crc >= 0; crc--) {
++		uint8_t code = 0;
++		int error;
++
++		nz_tc.crc = crc;
++		nz_irq_clear();
++		error = nz_tcm_command(NZ_CMD_IDENTIFY, NULL, 0, &code);
++		if (!error && nz_tc.msg_len >= 26) {
++			printf("PANDORA NEZHA TOUCH: TouchComm v1, CRC %s\n", crc ? "on" : "off");
++			nz_tcm_identify_parse();
++			return 0;
++		}
++	}
++	printf("PANDORA NEZHA TOUCH: no TCM answer on either CRC mode\n");
++	return EIO;
 +}
 +
 +/* ---- report parsing and the HID hand-off ---- */
@@ -823,17 +882,15 @@ index 0000000..3601f52
 +static void
 +nz_reset(void)
 +{
-+	nz_gpio_dir_out(NZ_RST_GPIO, 0);      /* active low */
++	nz_gpio_dir_out(NZ_RST_GPIO, 0);      /* active low: assert */
 +	nz_sleep_us(10000);
-+	nz_gpio_dir_out(NZ_RST_GPIO, 1);
++	nz_gpio_dir_out(NZ_RST_GPIO, 1);      /* release, then let the controller boot */
 +	nz_sleep_us(200000);
 +}
 +
 +static int
 +nz_bringup(void)
 +{
-+	uint8_t reply[TCM_MAX_READ];
-+	uint32_t len = 0;
 +
 +	nz_gpio_dir_in(NZ_IRQ_GPIO);
 +	nz_reset();
@@ -841,23 +898,11 @@ index 0000000..3601f52
 +		return EIO;
 +	}
 +
-+	/* Protocol: try v1 (CRC-16) first, then v2 (CRC-6); IDENTIFY tells us. */
-+	nz.proto = 1;
-+	if (nz_tcm_identify()) {
-+		nz.proto = 2;
-+		if (nz_tcm_identify()) {
-+			printf("PANDORA NEZHA TOUCH: no answer on SPI GENI, giving up\n");
-+			return EIO;
-+		}
++	if (nz_tcm_detect()) {
++		printf("PANDORA NEZHA TOUCH: no answer on SPI GENI, giving up\n");
++		return EIO;
 +	}
-+	printf("PANDORA NEZHA TOUCH: protocol v%u\n", nz.proto);
-+
-+	/* Consume the report the controller sends after reset, if any. */
-+	(void)nz_tcm_read(reply, &len);
-+
-+	nz_tcm_app_info();
-+	nz_tcm_report_config();
-+	nz_enable_report(1);
++	nz_tcm_config();
 +	return 0;
 +}
 +
@@ -871,9 +916,10 @@ index 0000000..3601f52
 +		return;
 +	}
 +	for (;;) {
-+		uint8_t buf[TCM_MAX_READ];
++		uint8_t code = 0;
 +		uint32_t len = 0;
-+		int error = nz_tcm_read(buf, &len);
++		int error = nz_tcm_header(&code, &len);
++
 +		if (error == EAGAIN) {
 +			nz_sleep_us(nz.poll_us);
 +			continue;
@@ -882,8 +928,21 @@ index 0000000..3601f52
 +			nz_sleep_us(nz.poll_us);
 +			continue;
 +		}
-+		if (len >= TCM_OBJ_BYTES) {
-+			nz_handle_report(buf, len);
++		if (code == NZ_TC_TOUCH && len) {
++			if (nz_tcm_payload(len, nz_tc.msg) == 0) {
++				nz_handle_report(nz_tc.msg, len);
++			}
++			continue;
++		}
++		if (code == NZ_TC_THP_FRAME && len) {
++			/* The Xiaomi panel streams THP raw frames; decode later, size now. */
++			if (nz_tcm_payload(len, NULL) == 0) {
++				printf("PANDORA NEZHA TOUCH: THP frame %u bytes\n", len);
++			}
++			continue;
++		}
++		if (len) {
++			(void)nz_tcm_payload(len, NULL);
 +		}
 +	}
 +}
