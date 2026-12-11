@@ -20,10 +20,10 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/dev/fuxi_perf.c			standard
 diff --git a/bsd/dev/nezha_touch.c b/bsd/dev/nezha_touch.c
 new file mode 100644
-index 0000000..cba0897
+index 0000000..d3c0f54
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,975 @@
+@@ -0,0 +1,1078 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -227,6 +227,8 @@ index 0000000..cba0897
 +	int       y[TCM_MAX_OBJECTS];
 +	int       down[TCM_MAX_OBJECTS];
 +	int       fingers;
++	uint8_t   config[256];
++	uint32_t  config_len;
 +};
 +
 +static struct nz_touch nz;
@@ -784,8 +786,11 @@ index 0000000..cba0897
 +		printf("PANDORA NEZHA TOUCH: app info failed (code %#x)\n", code);
 +	}
 +	nz.report_len = TCM_OBJ_BYTES;
-+	if (nz_tcm_command(NZ_CMD_GET_TOUCH_CONFIG, NULL, 0, &code) == 0) {
-+		nz_tc_hex("touch config", nz_tc.msg, nz_tc.msg_len);
++	if (nz_tcm_command(NZ_CMD_GET_TOUCH_CONFIG, NULL, 0, &code) == 0 && nz_tc.msg_len) {
++		nz.config_len = nz_tc.msg_len > sizeof(nz.config) ? (uint32_t)sizeof(nz.config) :
++		    nz_tc.msg_len;
++		memcpy(nz.config, nz_tc.msg, nz.config_len);
++		nz_tc_hex("touch config", nz.config, nz.config_len);
 +	}
 +	if (nz_tcm_command(NZ_CMD_ENABLE_REPORT, NULL, 0, &code)) {
 +		printf("PANDORA NEZHA TOUCH: enable report failed (code %#x)\n", code);
@@ -833,48 +838,146 @@ index 0000000..cba0897
 +	return (int)((int64_t)y * NZ_UI_H / (int64_t)nz.max_y);
 +}
 +
-+static void
-+nz_handle_report(const uint8_t *p, uint32_t len)
++/* ---- touch reports, decoded through the panel's own config blob ----
++ * GET_TOUCH_CONFIG (0x25) returns a descriptor list; a touch report (0x11) is then a bit
++ * stream whose layout that descriptor defines. Same interpreter as tc_touch_report() in
++ * pandora_touch.c, which is what the 17 Pro's panel needs:
++ *   0x00 end            0x01 for each active object   0x02 for each object
++ *   0x03 end for each   0x04 pad to next byte         0x05 status
++ *   0x06 object id      0x08 x                        0x09 y        0x18 object count
++ * ---- */
++
++static unsigned
++nz_bits(const uint8_t *p, unsigned nbytes, unsigned bitoff, unsigned bits)
 +{
-+	uint32_t objects = len / (nz.report_len ? nz.report_len : TCM_OBJ_BYTES);
-+	int seen[TCM_MAX_OBJECTS] = {0};
++	unsigned v = 0;
 +
-+	if (objects > nz.max_objects) {
-+		objects = nz.max_objects;
++	for (unsigned i = 0; i < bits; i++) {
++		unsigned off = bitoff + i;
++		unsigned byte = off >> 3;
++		unsigned bit = 7u - (off & 7u);
++
++		v <<= 1;
++		if (byte < nbytes) {
++			v |= (p[byte] >> bit) & 1u;
++		}
 +	}
-+	for (uint32_t i = 0; i < objects; i++) {
-+		const uint8_t *o = p + i * nz.report_len;
-+		uint32_t status = o[0];
-+		int x = (int)nz_get_le32(o + 1);
-+		int y = (int)nz_get_le32(o + 5);
-+		int down = (status & 0x03u) != 0;   /* 0 = lift, 1 = finger, 2 = reserved */
++	return v;
++}
 +
-+		if (x < 0 || y < 0 || (uint32_t)x >= NZ_PANEL_W + 64 ||
-+		    (uint32_t)y >= NZ_PANEL_H + 64) {
++static void
++nz_deliver(unsigned mask)
++{
++	for (unsigned id = 0; id < TCM_MAX_OBJECTS; id++) {
++		int down = (mask >> id) & 1u;
++
++		if (down == nz.down[id]) {
 +			continue;
 +		}
-+		seen[i] = 1;
-+		if (down != nz.down[i] || nz.x[i] != x || nz.y[i] != y) {
-+			nz.x[i] = x;
-+			nz.y[i] = y;
-+			nz.down[i] = down;
-+			if (!nz.nohid) {
-+				sweet_hid_touch((int)i, down, nz_map_x(x), nz_map_y(y));
++		nz.down[id] = down;
++		if (!nz.nohid) {
++			sweet_hid_touch((int)id, down, nz.x[id], nz.y[id]);
++		} else {
++			printf("PANDORA NEZHA TOUCH: %u %s %d,%d\n", id, down ? "down" : "up", nz.x[id],
++			    nz.y[id]);
++		}
++	}
++}
++
++static void
++nz_handle_report(const uint8_t *r, uint32_t n)
++{
++	unsigned status[TCM_MAX_OBJECTS] = {0}, xs[TCM_MAX_OBJECTS] = {0};
++	unsigned ys[TCM_MAX_OBJECTS] = {0};
++	unsigned idx = 0, off = 0, obj = 0, next = 0, active_objects = 0, end_foreach = 0;
++	int active_only = 0, have_count = 0;
++	unsigned mask = 0;
++
++	if (nz.config_len == 0) {
++		nz_tc_hex("report without config", r, n < 32 ? n : 32);
++		return;
++	}
++	while (idx < nz.config_len) {
++		uint8_t c = nz.config[idx++];
++		unsigned bits, v;
++
++		switch (c) {
++		case 0x00:
++			goto done;
++		case 0x01:
++			obj = 0;
++			next = idx;
++			active_only = 1;
++			break;
++		case 0x02:
++			obj = 0;
++			next = idx;
++			active_only = 0;
++			break;
++		case 0x03:
++			end_foreach = idx;
++			if (active_only) {
++				if (have_count) {
++					obj++;
++					if (obj + 1 < active_objects) {
++						idx = next;
++					}
++				} else if (off < n * 8) {
++					obj++;
++					idx = next;
++				}
 +			} else {
-+				printf("PANDORA NEZHA TOUCH: %u %s %d,%d\n", i,
-+				    down ? "down" : "up", nz_map_x(x), nz_map_y(y));
++				obj++;
++				if (obj + 1 < nz.max_objects) {
++					idx = next;
++				}
 +			}
++			break;
++		case 0x04:
++			off = (off + 7u) / 8u * 8u;
++			break;
++		default:
++			if (idx >= nz.config_len) {
++				goto done;
++			}
++			bits = nz.config[idx++];
++			v = nz_bits(r, n, off, bits);
++			off += bits;
++			if (c == 0x05 && obj < TCM_MAX_OBJECTS) {
++				status[obj] = v;
++			} else if (c == 0x06) {
++				obj = v;
++			} else if (c == 0x08 && obj < TCM_MAX_OBJECTS) {
++				xs[obj] = v;
++			} else if (c == 0x09 && obj < TCM_MAX_OBJECTS) {
++				ys[obj] = v;
++			} else if (c == 0x18) {
++				active_objects = v;
++				have_count = 1;
++				if (v == 0) {
++					if (end_foreach == 0) {
++						goto done;
++					}
++					idx = end_foreach;
++				}
++			}
++			break;
++		}
++		if (obj > 64) {
++			break;
 +		}
 +	}
-+	/* Objects that vanished are fingers lifted. */
-+	for (uint32_t i = 0; i < nz.max_objects; i++) {
-+		if (!seen[i] && nz.down[i]) {
-+			nz.down[i] = 0;
-+			if (!nz.nohid) {
-+				sweet_hid_touch((int)i, 0, nz_map_x(nz.x[i]), nz_map_y(nz.y[i]));
-+			}
++done:
++	for (unsigned id = 0; id < TCM_MAX_OBJECTS; id++) {
++		/* 1..5 = finger, glove, stylus, eraser, small object */
++		if (status[id] < 1 || status[id] > 5) {
++			continue;
 +		}
++		mask |= 1u << id;
++		nz.x[id] = nz_map_x((int)((uint64_t)xs[id] * NZ_PANEL_W / (nz.max_x + 1)));
++		nz.y[id] = nz_map_y((int)((uint64_t)ys[id] * NZ_PANEL_H / (nz.max_y + 1)));
 +	}
++	nz_deliver(mask);
 +}
 +
 +/* ---- reset and bring-up ---- */
