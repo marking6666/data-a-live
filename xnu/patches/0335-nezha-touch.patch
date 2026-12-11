@@ -20,10 +20,10 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/dev/fuxi_perf.c			standard
 diff --git a/bsd/dev/nezha_touch.c b/bsd/dev/nezha_touch.c
 new file mode 100644
-index 0000000..d3c0f54
+index 0000000..bab808f
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1078 @@
+@@ -0,0 +1,1237 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -229,6 +229,12 @@ index 0000000..d3c0f54
 +	int       fingers;
 +	uint8_t   config[256];
 +	uint32_t  config_len;
++	uint32_t  thp_thr;
++	uint32_t  thp_swap;
++	uint32_t  thp_flip;
++	uint32_t  thp_rows;
++	uint32_t  thp_cols;
++	uint32_t  thp_logs;
 +};
 +
 +static struct nz_touch nz;
@@ -980,6 +986,151 @@ index 0000000..d3c0f54
 +	nz_deliver(mask);
 +}
 +
++/* ---- THP raw frames (0xc0): the Xiaomi panel's heat-map report.
++ * Port of tc_thp_frame() from pandora_touch.c, which is what the 17 Pro's panel needs when
++ * the classic 0x11 reports do not come: payload is 64 header bytes then rows*cols int16 LE
++ * cells. A finger is a cell at or above nezha_thp_thr that is the largest in its 3x3
++ * neighbourhood; its position is the weighted centroid of that neighbourhood; ids are kept
++ * by nearest previous position. ---- */
++
++static int
++nz_thp_cell(const uint8_t *d, unsigned cols, unsigned r, unsigned c)
++{
++	size_t i = 2 * ((size_t)r * cols + c);
++
++	return (int)(int16_t)(d[i] | (d[i + 1] << 8));
++}
++
++static void
++nz_handle_thp(const uint8_t *f, uint32_t n)
++{
++	unsigned rows = nz.thp_rows ? nz.thp_rows : 16;
++	unsigned cols = nz.thp_cols ? nz.thp_cols : 35;
++	unsigned cells = rows * cols;
++	int thr = (int)nz.thp_thr;
++	int found = 0;
++	int fx[TCM_MAX_OBJECTS], fy[TCM_MAX_OBJECTS];
++	unsigned mask = 0, used = 0;
++	int px[TCM_MAX_OBJECTS], py[TCM_MAX_OBJECTS];
++
++	if (thr == 0) {
++		thr = 200;
++	}
++	if (n < 64 + 2 * cells) {
++		printf("PANDORA NEZHA TOUCH: THP frame too short: %u < %u\n", n,
++		    (unsigned)(64 + 2 * cells));
++		return;
++	}
++	{
++		const uint8_t *d = f + 64;
++
++		for (unsigned r = 0; r < rows && found < (int)TCM_MAX_OBJECTS; r++) {
++			for (unsigned c = 0; c < cols && found < (int)TCM_MAX_OBJECTS; c++) {
++				int v = nz_thp_cell(d, cols, r, c);
++				int peak = 1;
++				long sw = 0, sr = 0, sc = 0;
++
++				if (v < thr) {
++					continue;
++				}
++				for (int dr = -1; dr <= 1; dr++) {
++					for (int dc = -1; dc <= 1; dc++) {
++						int rr = (int)r + dr, cc = (int)c + dc;
++						int w;
++
++						if (rr < 0 || cc < 0 || rr >= (int)rows || cc >= (int)cols) {
++							continue;
++						}
++						w = nz_thp_cell(d, cols, (unsigned)rr, (unsigned)cc);
++						if (w > v || (w == v && (dr < 0 || (dr == 0 && dc < 0)))) {
++							peak = 0;
++						}
++						w -= thr / 2;
++						if (w > 0) {
++							sw += w;
++							sr += (long)w * (2 * rr + 1);
++							sc += (long)w * (2 * cc + 1);
++						}
++					}
++				}
++				if (!peak || sw == 0) {
++					continue;
++				}
++				{
++					long rpos = sr * 8 / sw, cpos = sc * 8 / sw;   /* 1/16 cell */
++					long xc = nz.thp_swap ? cpos : rpos;
++					long yc = nz.thp_swap ? rpos : cpos;
++					unsigned xn = nz.thp_swap ? cols : rows;
++					unsigned yn = nz.thp_swap ? rows : cols;
++
++					if (nz.thp_flip & 1u) {
++						xc = (long)xn * 16 - xc;
++					}
++					if (nz.thp_flip & 2u) {
++						yc = (long)yn * 16 - yc;
++					}
++					fx[found] = nz_map_x((int)((uint64_t)xc * NZ_PANEL_W /
++					    ((uint64_t)xn * 16)));
++					fy[found] = nz_map_y((int)((uint64_t)yc * NZ_PANEL_H /
++					    ((uint64_t)yn * 16)));
++					found++;
++				}
++			}
++		}
++	}
++
++	/* Keep ids by nearest previous position, then hand new peaks to free ids. */
++	for (unsigned id = 0; id < TCM_MAX_OBJECTS; id++) {
++		int best = -1;
++		long bd = 200L * 200L;
++
++		if (!(nz.down[id])) {
++			continue;
++		}
++		for (int k = 0; k < found; k++) {
++			long dx, dy, dd;
++
++			if (used & (1u << k)) {
++				continue;
++			}
++			dx = fx[k] - nz.x[id];
++			dy = fy[k] - nz.y[id];
++			dd = dx * dx + dy * dy;
++			if (dd < bd) {
++				bd = dd;
++				best = k;
++			}
++		}
++		if (best >= 0) {
++			used |= 1u << best;
++			mask |= 1u << id;
++			px[id] = fx[best];
++			py[id] = fy[best];
++		}
++	}
++	for (int k = 0; k < found; k++) {
++		if (used & (1u << k)) {
++			continue;
++		}
++		for (unsigned id = 0; id < TCM_MAX_OBJECTS; id++) {
++			if (!(mask & (1u << id)) && !nz.down[id]) {
++				mask |= 1u << id;
++				px[id] = fx[k];
++				py[id] = fy[k];
++				break;
++			}
++		}
++	}
++
++	for (unsigned id = 0; id < TCM_MAX_OBJECTS; id++) {
++		if (mask & (1u << id)) {
++			nz.x[id] = px[id];
++			nz.y[id] = py[id];
++		}
++	}
++	nz_deliver(mask);
++}
++
 +/* ---- reset and bring-up ---- */
 +
 +static void
@@ -1038,9 +1189,11 @@ index 0000000..d3c0f54
 +			continue;
 +		}
 +		if (code == NZ_TC_THP_FRAME && len) {
-+			/* The Xiaomi panel streams THP raw frames; decode later, size now. */
-+			if (nz_tcm_payload(len, NULL) == 0) {
-+				printf("PANDORA NEZHA TOUCH: THP frame %u bytes\n", len);
++			if (nz_tcm_payload(len, nz_tc.msg) == 0) {
++				if (nz.thp_logs) {
++					printf("PANDORA NEZHA TOUCH: THP frame %u bytes\n", len);
++				}
++				nz_handle_thp(nz_tc.msg, len);
 +			}
 +			continue;
 +		}
@@ -1065,6 +1218,12 @@ index 0000000..d3c0f54
 +	(void)PE_parse_boot_argn("nezha_touch_nohid", &nohid, sizeof(nohid));
 +	(void)PE_parse_boot_argn("nezha_touch_poll_us", &poll, sizeof(poll));
 +	(void)PE_parse_boot_argn("nezha_touch_div", &nz.clk_div, sizeof(nz.clk_div));
++	(void)PE_parse_boot_argn("nezha_thp_thr", &nz.thp_thr, sizeof(nz.thp_thr));
++	(void)PE_parse_boot_argn("nezha_thp_swap", &nz.thp_swap, sizeof(nz.thp_swap));
++	(void)PE_parse_boot_argn("nezha_thp_flip", &nz.thp_flip, sizeof(nz.thp_flip));
++	(void)PE_parse_boot_argn("nezha_thp_rows", &nz.thp_rows, sizeof(nz.thp_rows));
++	(void)PE_parse_boot_argn("nezha_thp_cols", &nz.thp_cols, sizeof(nz.thp_cols));
++	(void)PE_parse_boot_argn("nezha_thp_logs", &nz.thp_logs, sizeof(nz.thp_logs));
 +
 +	nz.enabled = 1;
 +	nz.irq_mode = irq ? 1 : 0;
