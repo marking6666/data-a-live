@@ -1,0 +1,55 @@
+SWEET: allow unsigned binaries when sweet_cs_unsigned=1 is set.
+
+iOS binaries are covered by a static trust cache, not by an embedded
+signature; this kernel has no trust-cache runtime, so process_signature()
+marks every exec CS_KILLED and launchd dies before user space starts.
+The boot-arg keeps the default behaviour unchanged.
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7325,9 +7325,46 @@
+ 	return error;
+ }
+ 
++
++/* sweet_cs_unsigned=1: do not enforce the exec signature result (research only). */
++static int sweet_cs_unsigned = -1;
++
++static int
++sweet_cs_unsigned_enabled(void)
++{
++	if (sweet_cs_unsigned < 0) {
++		uint32_t value = 0;
++		sweet_cs_unsigned = (PE_parse_boot_argn("sweet_cs_unsigned", &value,
++		    sizeof(value)) && value) ? 1 : 0;
++		if (sweet_cs_unsigned) {
++			printf("SWEET CS: unsigned binaries allowed by boot-arg\n");
++		}
++	}
++	return sweet_cs_unsigned;
++}
++
+ static int
+ process_signature(proc_t p, struct image_params *imgp)
+ {
++
++	/*
++	 * SWEET: research escape hatch. iOS binaries carry no embedded signature;
++	 * their validity comes from a trust cache this kernel does not have, so
++	 * every exec would be killed as CS_KILLED. With sweet_cs_unsigned=1 the
++	 * result of the signature check is not enforced.
++	 */
++	if (sweet_cs_unsigned_enabled()) {
++		if (imgp->ip_mac_return != 0) {
++			printf("SWEET CS: overriding MAC exec denial %d for pid %d\n",
++			    imgp->ip_mac_return, proc_getpid(p));
++			imgp->ip_mac_return = 0;
++		}
++		proc_lock(p);
++		proc_csflags_set(p, CS_VALID | CS_SIGNED | CS_PLATFORM_BINARY);
++		proc_unlock(p);
++		return 0;
++	}
++
+ 	mach_port_t port = IPC_PORT_NULL;
+ 	kern_return_t kr = KERN_FAILURE;
+ 	int error = EACCES;
