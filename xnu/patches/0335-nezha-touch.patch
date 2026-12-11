@@ -1,0 +1,694 @@
+NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE (patch 0335).
+
+The 17 Ultra reports synaptics,tcm-spi on qcom,spi-geni @0x1a80000 (15 MHz, mode 0,
+ATTN on TLMM GPIO 158, reset on GPIO 66, panel 1200x2608). The 17 Pro driver talks
+TouchComm over GPI DMA to an S3910, so this is a new driver: SPI GENI byte transport,
+TCM v1 (CRC-16) / v2 (CRC-6) framing, IDENTIFY / GET_APPLICATION_INFO,
+GET_TOUCH_REPORT_CONFIG, ENABLE_REPORT, report parsing, 1200x2608 -> 1125x2436
+mapping, and the same SweetHIDTouch hand-off. Off unless nezha_touch=1.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,6 +113,7 @@ bsd/dev/pandora_touch.c			standard
+ bsd/dev/pandora_amp.c			standard
+ bsd/dev/pandora_selftest.c		standard
+ bsd/dev/pandora_adsp.c		standard
+ bsd/dev/pandora_files.c		standard
++bsd/dev/nezha_touch.c			standard
+ bsd/dev/fuxi_adreno.c			standard
+ bsd/dev/fuxi_perf.c			standard
+diff --git a/bsd/dev/nezha_touch.c b/bsd/dev/nezha_touch.c
+new file mode 100644
+index 0000000..558a7e7
+--- /dev/null
++++ b/bsd/dev/nezha_touch.c
+@@ -0,0 +1,668 @@
++/*
++ * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
++ * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
++ * DMA, this controller talks TCM over SPI, so nothing of pandora_touch.c applies
++ * except the SweetHIDTouch hand-off at the end.
++ *
++ * Hardware, from nezha-recon/devicetree.dts:
++ *   synaptics_tcm@0 { compatible = "synaptics,tcm-spi"; reg = <0>; 
++ *                     spi-max-frequency = <0xe4e1c0>;         // 15 000 000 Hz
++ *                     interrupt-parent = <0x30>; interrupts = <0x9e 0x2008>;  // TLMM GPIO 158
++ *                     synaptics,irq-gpio    = <0x30 0x9e 0x2008>;
++ *                     synaptics,reset-gpio  = <0x30 0x42 0x00>;   // TLMM GPIO 66, active low
++ *                     synaptics,avdd-name = "avdd";  avdd-supply  = <0x757>;
++ *                     synaptics,iovdd-name = "iovdd"; iovdd-supply = <0x45b>; };
++ *   qcom,spi-geni @ 0x1a80000, SE clock index 0x47 / 0x80, VDD on the 0x80 rail.
++ *   Panel reports 1200 x 2608 physical pixels; iOS believes it is 1125 x 2436.
++ *
++ * Boot-args (all optional):
++ *   nezha_touch=1            turn the driver on (default 0: the boot is unaffected)
++ *   nezha_touch_dump=1       dump the SE/TLMM/GCC registers before touching anything
++ *   nezha_touch_div=N        SER clock divider written by hand (0: use the computed one)
++ *   nezha_touch_poll_us=N    poll period when ATTN is not used (default 4000)
++ *   nezha_touch_irq=1        use the ATTN GPIO interrupt instead of polling
++ *   nezha_touch_nohid=1      do everything but the HID reports (bring-up)
++ *
++ * Bring-up order, each step its own boot (the design note's test plan):
++ *   1. register dump: the SE block, TLMM pin config, GCC votes
++ *   2. reset + IDENTIFY (0x02): protocol version, mode, part number, max write size
++ *   3. GET_APPLICATION_INFO (0x20) + GET_TOUCH_REPORT_CONFIG (0x25)
++ *   4. ENABLE_REPORT (0x05) and REPORT_TOUCH (0x11) parsing with the finger down
++ *   5. coordinates mapped 1200x2608 -> 1125x2436 and handed to SweetHIDTouch
++ */
++#if defined(PANDORA)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/kernel.h>
++#include <sys/proc.h>
++#include <sys/kauth.h>
++#include <sys/vnode.h>
++#include <kern/thread.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <machine/machine_routines.h>
++#include <IOKit/IOKitLib.h>
++
++/* ---- physical addresses (nezha) ---- */
++#define NZ_SE_PA        0x01a80000ull   /* qcom,spi-geni, reg 0x4000            */
++#define NZ_SE_SIZE      0x4000ull
++#define NZ_TLMM_PA      0x0f100000ull   /* TLMM: 0x1000 per pin (patch 0130)    */
++#define NZ_TLMM_SIZE    0x400000ull
++
++#define NZ_IRQ_GPIO     158u            /* synaptics,irq-gpio                   */
++#define NZ_RST_GPIO     66u             /* synaptics,reset-gpio, active low     */
++
++/* ---- TLMM ---- */
++#define TLMM_CFG(n)     (0x1000u * (n))
++#define TLMM_IO(n)      (TLMM_CFG(n) + 0x4u)
++#define TLMM_INTR_CFG(n) (TLMM_CFG(n) + 0x8u)
++#define TLMM_FUNC_GPIO  0u
++
++/* ---- Qualcomm GENI / SE registers (drivers/spi/spi-geni-qcom.c, se_geni.h).
++ * The SPI-only ones (0x2xx) move between SoC generations, so the first boot dumps the
++ * whole block and nz_touch_dump=1 is the authority over this table. ---- */
++#define GENI_CONFIG_REG         0x0000u
++#define GENI_FORCE_DEFAULT_REG  0x0020u
++#define GENI_OUTPUT_CTRL        0x0024u
++#define SE_GENI_STATUS          0x0040u
++#define SE_GENI_S_CMD0          0x0630u
++#define SE_GENI_S_CMD_CTRL      0x0634u
++#define SE_GENI_M_CMD0          0x0600u
++#define SE_GENI_M_CMD_CTRL      0x0604u
++#define SE_GENI_TX_FIFO_STATUS  0x0660u
++#define SE_GENI_RX_FIFO_STATUS  0x0664u
++#define SE_GENI_TX_FIFO         0x0670u
++#define SE_GENI_RX_FIFO         0x0674u
++#define SE_GENI_TX_WATERMARK    0x0680u
++#define SE_GENI_RX_WATERMARK    0x0684u
++#define SE_GENI_IOS             0x0690u
++#define SE_GENI_M_IRQ_STATUS    0x0610u
++#define SE_GENI_M_IRQ_EN        0x0614u
++#define SE_GENI_M_IRQ_CLEAR     0x0618u
++#define SE_GENI_S_IRQ_STATUS    0x0640u
++#define SE_GENI_S_IRQ_EN        0x0644u
++#define SE_GENI_S_IRQ_CLEAR     0x0648u
++#define SE_SPI_CPHA             0x0224u
++#define SE_SPI_CPOL             0x0228u
++#define SE_SPI_DEMUX_SEL        0x0230u
++#define SE_SPI_CS_CONTROL       0x0238u
++#define SE_SPI_CLK_CFG          0x0240u   /* SER clock divider; verify by dump */
++
++#define SE_GENI_STATUS_M_GENI_CMD_ACTIVE (1u << 0)
++#define SE_GENI_STATUS_S_GENI_CMD_ACTIVE (1u << 1)
++#define SE_GENI_STATUS_M_CMD_OVERRUN     (1u << 4)
++#define SE_GENI_TX_FIFO_NOT_EMPTY        (1u << 0)
++#define SE_GENI_RX_FIFO_NOT_EMPTY        (1u << 0)
++#define SE_GENI_RX_LAST_BYTE             (1u << 1)
++
++/* ---- TCM (TouchComm) ---- */
++#define TCM_CMD_IDENTIFY            0x02u
++#define TCM_CMD_RESET               0x04u
++#define TCM_CMD_ENABLE_REPORT       0x05u
++#define TCM_CMD_DISABLE_REPORT      0x06u
++#define TCM_CMD_GET_APPLICATION_INFO 0x20u
++#define TCM_CMD_GET_TOUCH_REPORT_CONFIG 0x25u
++#define TCM_CMD_GET_TOUCH_INFO      0x2eu
++#define TCM_REPORT_IDENTIFY         0x10u
++#define TCM_REPORT_TOUCH            0x11u
++
++#define TCM_STATUS_IDLE             0x00u
++#define TCM_STATUS_OK               0x01u
++#define TCM_STATUS_CONTINUED_READ   0x03u
++#define TCM_STATUS_PREVIOUS_PENDING 0x0du
++
++#define TCM_MAX_OBJECTS             10u
++#define TCM_OBJ_BYTES               41u   /* status + 8 u32 + 5 u32 custom       */
++#define TCM_HDR_BYTES               4u    /* status/report + length + 2 reserved  */
++#define TCM_CRC_BYTES               2u
++#define TCM_MAX_READ                256u
++#define TCM_MAX_WRITE               16u
++
++/* ---- panel -> iOS coordinates ---- */
++#define NZ_PANEL_W      1200u
++#define NZ_PANEL_H      2608u
++#define NZ_UI_W         1125u
++#define NZ_UI_H         2436u
++
++#define NZ_POLL_MIN_US  1000u
++#define NZ_POLL_MAX_US  50000u
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation,
++    void *parameter, uint8_t priority, thread_t *new_thread);
++
++struct nz_touch {
++	vm_offset_t se;              /* SE block              */
++	vm_offset_t tlmm;            /* TLMM                  */
++	int       enabled;
++	int       irq_mode;
++	int       nohid;
++	uint32_t  poll_us;
++	uint32_t  clk_div;
++	uint32_t  proto;             /* 1 = TouchComm v1 (CRC-16), 2 = v2 (CRC-6) */
++	uint32_t  max_x, max_y;      /* reported by GET_APPLICATION_INFO          */
++	uint32_t  max_objects;
++	uint32_t  report_len;        /* bytes per object from GET_TOUCH_REPORT_CONFIG */
++	uint8_t   wr_buf[TCM_MAX_WRITE];
++	uint8_t   rd_buf[TCM_MAX_READ];
++	int       x[TCM_MAX_OBJECTS];
++	int       y[TCM_MAX_OBJECTS];
++	int       down[TCM_MAX_OBJECTS];
++	int       fingers;
++};
++
++static struct nz_touch nz;
++
++/* ---- small helpers ---- */
++
++static uint32_t
++nz_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(uintptr_t)(base + off);
++}
++
++static void
++nz_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(uintptr_t)(base + off) = v;
++}
++
++static void
++nz_sleep_us(uint64_t us)
++{
++	uint64_t end, now;
++	clock_interval_to_deadline((uint32_t)us, 1000 /* ns per us */, &end);
++	do {
++		clock_get_uptime(&now);
++		if (now >= end) {
++			break;
++		}
++		delay_for_interval(100, 1000);
++	} while (1);
++}
++
++/* CRC-16/CCITT (v1) and CRC-6 (v2), from SYNA-TouchSW tcm-v1 (GPL-2.0). */
++static uint16_t
++nz_crc16(const uint8_t *d, size_t n)
++{
++	uint16_t crc = 0xffff;
++	for (size_t i = 0; i < n; i++) {
++		crc ^= (uint16_t)d[i] << 8;
++		for (int b = 0; b < 8; b++) {
++			crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
++		}
++	}
++	return crc;
++}
++
++static uint8_t
++nz_crc6(const uint8_t *d, size_t n)
++{
++	uint8_t crc = 0x3fu;
++	for (size_t i = 0; i < n; i++) {
++		crc ^= d[i];
++		for (int b = 0; b < 8; b++) {
++			crc = (crc & 0x20) ? (uint8_t)((crc << 1) ^ 0x03) : (uint8_t)(crc << 1);
++		}
++	}
++	return crc & 0x3f;
++}
++
++static uint32_t
++nz_get_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
++	    ((uint32_t)p[3] << 24);
++}
++
++/* ---- GPIO on the TLMM ---- */
++
++static void
++nz_gpio_dir_out(unsigned pin, int level)
++{
++	nz_wr(nz.tlmm, TLMM_IO(pin), level ? 1u : 0u);
++	nz_wr(nz.tlmm, TLMM_CFG(pin), (1u << 9) | TLMM_FUNC_GPIO);   /* OE | func gpio */
++}
++
++static void
++nz_gpio_dir_in(unsigned pin)
++{
++	nz_wr(nz.tlmm, TLMM_CFG(pin), TLMM_FUNC_GPIO);
++}
++
++static int
++nz_gpio_get(unsigned pin)
++{
++	return (int)(nz_rd(nz.tlmm, TLMM_IO(pin)) & 1u);
++}
++
++/* ---- register dump: the authority for the table above ---- */
++
++static void
++nz_dump(const char *what, vm_offset_t base, uint32_t from, uint32_t to)
++{
++	for (uint32_t o = from; o < to; o += 32) {
++		printf("PANDORA NEZHA TOUCH: %s %#06x: %#x %#x %#x %#x %#x %#x %#x %#x\n",
++		    what, o, nz_rd(base, o), nz_rd(base, o + 4), nz_rd(base, o + 8),
++		    nz_rd(base, o + 12), nz_rd(base, o + 16), nz_rd(base, o + 20),
++		    nz_rd(base, o + 24), nz_rd(base, o + 28));
++	}
++}
++
++/* ---- SPI over the GENI SE: byte-wise, polled, 8-bit frames, mode 0 ---- */
++
++static int
++nz_spi_wait_tx_room(void)
++{
++	for (int i = 0; i < 10000; i++) {
++		if (!(nz_rd(nz.se, SE_GENI_TX_FIFO_STATUS) & SE_GENI_TX_FIFO_NOT_EMPTY)) {
++			return 0;
++		}
++		nz_sleep_us(10);
++	}
++	return ETIMEDOUT;
++}
++
++static int
++nz_spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
++{
++	for (uint32_t i = 0; i < len; i++) {
++		uint32_t byte = tx ? tx[i] : 0xffu;
++		if (nz_spi_wait_tx_room()) {
++			printf("PANDORA NEZHA TOUCH: TX FIFO stuck at byte %u\n", i);
++			return ETIMEDOUT;
++		}
++		nz_wr(nz.se, SE_GENI_TX_FIFO, byte);
++		for (int w = 0; w < 2000; w++) {
++			if (nz_rd(nz.se, SE_GENI_RX_FIFO_STATUS) & SE_GENI_RX_FIFO_NOT_EMPTY) {
++				uint32_t v = nz_rd(nz.se, SE_GENI_RX_FIFO);
++				if (rx) {
++					rx[i] = (uint8_t)(v & 0xffu);
++				}
++				break;
++			}
++			nz_sleep_us(5);
++		}
++	}
++	return 0;
++}
++
++static int
++nz_spi_init(void)
++{
++	/* Mode 0, 8-bit, CS held by the controller for the whole transaction. */
++	nz_wr(nz.se, SE_SPI_CPHA, 0);
++	nz_wr(nz.se, SE_SPI_CPOL, 0);
++	if (nz.clk_div) {
++		nz_wr(nz.se, SE_SPI_CLK_CFG, nz.clk_div);
++	}
++	nz_wr(nz.se, SE_GENI_TX_WATERMARK, 1);
++	nz_wr(nz.se, SE_GENI_RX_WATERMARK, 1);
++	nz_wr(nz.se, SE_GENI_M_IRQ_EN, 0);
++	nz_wr(nz.se, SE_GENI_S_IRQ_EN, 0);
++	nz_wr(nz.se, GENI_FORCE_DEFAULT_REG, 1);
++
++	printf("PANDORA NEZHA TOUCH: SE status %#x ios %#x clk_cfg %#x cpha %#x cpol %#x\n",
++	    nz_rd(nz.se, SE_GENI_STATUS), nz_rd(nz.se, SE_GENI_IOS),
++	    nz_rd(nz.se, SE_SPI_CLK_CFG), nz_rd(nz.se, SE_SPI_CPHA),
++	    nz_rd(nz.se, SE_SPI_CPOL));
++	return 0;
++}
++
++/* ---- TCM framing ---- */
++
++/* Write one command frame: header(2) + payload + CRC. */
++static int
++nz_tcm_write(uint8_t cmd, const uint8_t *payload, uint32_t len)
++{
++	uint32_t n = 0;
++	nz.wr_buf[n++] = cmd;
++	nz.wr_buf[n++] = (uint8_t)len;
++	for (uint32_t i = 0; i < len; i++) {
++		nz.wr_buf[n++] = payload ? payload[i] : 0;
++	}
++	if (nz.proto == 2) {
++		uint8_t crc6 = nz_crc6(nz.wr_buf, n);
++		nz.wr_buf[n++] = crc6;
++	} else {
++		uint16_t crc = nz_crc16(nz.wr_buf, n);
++		nz.wr_buf[n++] = (uint8_t)(crc & 0xff);
++		nz.wr_buf[n++] = (uint8_t)(crc >> 8);
++	}
++	return nz_spi_xfer(nz.wr_buf, NULL, n);
++}
++
++/*
++ * Read one message. The controller answers with 0xff while it has nothing, so the
++ * status byte tells the two apart: 0xff = idle, TCM_STATUS_* = a message.
++ */
++static int
++nz_tcm_read(uint8_t *out, uint32_t *out_len)
++{
++	uint8_t hdr[TCM_HDR_BYTES];
++	int error = nz_spi_xfer(NULL, hdr, sizeof(hdr));
++	if (error) {
++		return error;
++	}
++	if (hdr[0] == 0xffu) {
++		return EAGAIN;
++	}
++	uint32_t len = hdr[1];
++	if (len > TCM_MAX_READ - TCM_HDR_BYTES - TCM_CRC_BYTES) {
++		printf("PANDORA NEZHA TOUCH: absurd length %u for status %#x\n", len, hdr[0]);
++		return EIO;
++	}
++	if (len) {
++		error = nz_spi_xfer(NULL, out, len);
++		if (error) {
++			return error;
++		}
++	}
++	uint8_t crc[TCM_CRC_BYTES];
++	error = nz_spi_xfer(NULL, crc, nz.proto == 2 ? 1 : 2);
++	if (error) {
++		return error;
++	}
++	*out_len = len;
++	return 0;
++}
++
++/* A command's answer: the first byte of the payload is the status. */
++static int
++nz_tcm_command(uint8_t cmd, const uint8_t *payload, uint32_t len, uint8_t *reply,
++    uint32_t *reply_len)
++{
++	for (int attempt = 0; attempt < 40; attempt++) {
++		nz_tcm_write(cmd, payload, len);
++		for (int spin = 0; spin < 25; spin++) {
++			uint32_t got = 0;
++			int error = nz_tcm_read(reply, &got);
++			if (error == EAGAIN) {
++				nz_sleep_us(200);
++				continue;
++			}
++			if (error) {
++				return error;
++			}
++			if (reply_len) {
++				*reply_len = got;
++			}
++			/* The payload's first byte is the command status. */
++			if (got > 0 && reply[0] == TCM_STATUS_OK) {
++				return 0;
++			}
++			if (got > 0 && reply[0] == TCM_STATUS_PREVIOUS_PENDING) {
++				break;   /* write it again */
++			}
++		}
++	}
++	return ETIMEDOUT;
++}
++
++static int
++nz_tcm_identify(void)
++{
++	uint8_t reply[TCM_MAX_READ] = {0};
++	uint32_t len = 0;
++	int error = nz_tcm_command(TCM_CMD_IDENTIFY, NULL, 0, reply, &len);
++	if (error) {
++		printf("PANDORA NEZHA TOUCH: IDENTIFY failed %d (protocol guess %u)\n",
++		    error, nz.proto);
++		return error;
++	}
++	/* v1 identify: version(2) mode(1) part[16] build[4] max_wr_size(2) */
++	if (len >= 2) {
++		printf("PANDORA NEZHA TOUCH: identify version %u.%u mode %#x\n", reply[1], reply[2],
++		    len > 3 ? reply[3] : 0);
++	}
++	if (len >= 25) {
++		char part[17];
++		for (int i = 0; i < 16; i++) {
++			part[i] = (char)reply[4 + i];
++		}
++		part[16] = 0;
++		printf("PANDORA NEZHA TOUCH: part %s build %02x%02x%02x%02x max_wr %u\n", part,
++		    reply[20], reply[21], reply[22], reply[23],
++		    (unsigned)(reply[24] | (len > 25 ? reply[25] << 8 : 0)));
++	}
++	return 0;
++}
++
++static void
++nz_tcm_app_info(void)
++{
++	uint8_t reply[TCM_MAX_READ] = {0};
++	uint32_t len = 0;
++	if (nz_tcm_command(TCM_CMD_GET_APPLICATION_INFO, NULL, 0, reply, &len) == 0) {
++		nz.max_x = nz_get_le32(&reply[4]);
++		nz.max_y = nz_get_le32(&reply[8]);
++		nz.max_objects = len > 16 ? nz_get_le32(&reply[12]) : TCM_MAX_OBJECTS;
++		if (nz.max_objects == 0 || nz.max_objects > TCM_MAX_OBJECTS) {
++			nz.max_objects = TCM_MAX_OBJECTS;
++		}
++		printf("PANDORA NEZHA TOUCH: app info max %ux%u, %u objects\n", nz.max_x, nz.max_y,
++		    nz.max_objects);
++	}
++}
++
++static void
++nz_tcm_report_config(void)
++{
++	uint8_t reply[TCM_MAX_READ] = {0};
++	uint32_t len = 0;
++	nz.report_len = TCM_OBJ_BYTES;
++	if (nz_tcm_command(TCM_CMD_GET_TOUCH_REPORT_CONFIG, NULL, 0, reply, &len) == 0) {
++		/* The blob lists the objects' sizes; the first u32 after the status counts them. */
++		uint32_t objects = len > 4 ? nz_get_le32(&reply[4]) : 0;
++		if (objects > 0 && objects <= TCM_MAX_OBJECTS && len > 8) {
++			nz.report_len = nz_get_le32(&reply[8]);
++		}
++		printf("PANDORA NEZHA TOUCH: report config %u objects, %u bytes each\n", objects,
++		    nz.report_len);
++	}
++	if (nz.report_len == 0 || nz.report_len > TCM_MAX_READ / TCM_MAX_OBJECTS) {
++		nz.report_len = TCM_OBJ_BYTES;
++	}
++}
++
++static void
++nz_enable_report(int on)
++{
++	uint8_t reply[TCM_MAX_READ] = {0};
++	uint32_t len = 0;
++	int error = nz_tcm_command(on ? TCM_CMD_ENABLE_REPORT : TCM_CMD_DISABLE_REPORT, NULL, 0,
++	    reply, &len);
++	printf("PANDORA NEZHA TOUCH: %s report -> %d\n", on ? "enable" : "disable", error);
++}
++
++/* ---- report parsing and the HID hand-off ---- */
++
++static int
++nz_map_x(int x)
++{
++	if (nz.max_x == 0) {
++		return x;
++	}
++	return (int)((int64_t)x * NZ_UI_W / (int64_t)nz.max_x);
++}
++
++static int
++nz_map_y(int y)
++{
++	if (nz.max_y == 0) {
++		return y;
++	}
++	return (int)((int64_t)y * NZ_UI_H / (int64_t)nz.max_y);
++}
++
++static void
++nz_handle_report(const uint8_t *p, uint32_t len)
++{
++	uint32_t objects = len / (nz.report_len ? nz.report_len : TCM_OBJ_BYTES);
++	int seen[TCM_MAX_OBJECTS] = {0};
++
++	if (objects > nz.max_objects) {
++		objects = nz.max_objects;
++	}
++	for (uint32_t i = 0; i < objects; i++) {
++		const uint8_t *o = p + i * nz.report_len;
++		uint32_t status = o[0];
++		int x = (int)nz_get_le32(o + 1);
++		int y = (int)nz_get_le32(o + 5);
++		int down = (status & 0x03u) != 0;   /* 0 = lift, 1 = finger, 2 = reserved */
++
++		if (x < 0 || y < 0 || (uint32_t)x >= NZ_PANEL_W + 64 ||
++		    (uint32_t)y >= NZ_PANEL_H + 64) {
++			continue;
++		}
++		seen[i] = 1;
++		if (down != nz.down[i] || nz.x[i] != x || nz.y[i] != y) {
++			nz.x[i] = x;
++			nz.y[i] = y;
++			nz.down[i] = down;
++			if (!nz.nohid) {
++				sweet_hid_touch((int)i, down, nz_map_x(x), nz_map_y(y));
++			} else {
++				printf("PANDORA NEZHA TOUCH: %u %s %d,%d\n", i,
++				    down ? "down" : "up", nz_map_x(x), nz_map_y(y));
++			}
++		}
++	}
++	/* Objects that vanished are fingers lifted. */
++	for (uint32_t i = 0; i < nz.max_objects; i++) {
++		if (!seen[i] && nz.down[i]) {
++			nz.down[i] = 0;
++			if (!nz.nohid) {
++				sweet_hid_touch((int)i, 0, nz_map_x(nz.x[i]), nz_map_y(nz.y[i]));
++			}
++		}
++	}
++}
++
++/* ---- reset and bring-up ---- */
++
++static void
++nz_reset(void)
++{
++	nz_gpio_dir_out(NZ_RST_GPIO, 0);      /* active low */
++	nz_sleep_us(10000);
++	nz_gpio_dir_out(NZ_RST_GPIO, 1);
++	nz_sleep_us(200000);
++}
++
++static int
++nz_bringup(void)
++{
++	uint8_t reply[TCM_MAX_READ];
++	uint32_t len = 0;
++
++	nz_gpio_dir_in(NZ_IRQ_GPIO);
++	nz_reset();
++	if (nz_spi_init()) {
++		return EIO;
++	}
++
++	/* Protocol: try v1 (CRC-16) first, then v2 (CRC-6); IDENTIFY tells us. */
++	nz.proto = 1;
++	if (nz_tcm_identify()) {
++		nz.proto = 2;
++		if (nz_tcm_identify()) {
++			printf("PANDORA NEZHA TOUCH: no answer on SPI GENI, giving up\n");
++			return EIO;
++		}
++	}
++	printf("PANDORA NEZHA TOUCH: protocol v%u\n", nz.proto);
++
++	/* Consume the report the controller sends after reset, if any. */
++	(void)nz_tcm_read(reply, &len);
++
++	nz_tcm_app_info();
++	nz_tcm_report_config();
++	nz_enable_report(1);
++	return 0;
++}
++
++static void
++nz_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++
++	if (nz_bringup()) {
++		return;
++	}
++	for (;;) {
++		uint8_t buf[TCM_MAX_READ];
++		uint32_t len = 0;
++		int error = nz_tcm_read(buf, &len);
++		if (error == EAGAIN) {
++			nz_sleep_us(nz.poll_us);
++			continue;
++		}
++		if (error) {
++			nz_sleep_us(nz.poll_us);
++			continue;
++		}
++		if (len >= TCM_OBJ_BYTES) {
++			nz_handle_report(buf, len);
++		}
++	}
++}
++
++void
++nezha_touch_init(void)
++{
++	uint32_t on = 0, irq = 0, dump = 0, nohid = 0, poll = 0;
++	thread_t thread;
++
++	(void)PE_parse_boot_argn("nezha_touch", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	(void)PE_parse_boot_argn("nezha_touch_irq", &irq, sizeof(irq));
++	(void)PE_parse_boot_argn("nezha_touch_dump", &dump, sizeof(dump));
++	(void)PE_parse_boot_argn("nezha_touch_nohid", &nohid, sizeof(nohid));
++	(void)PE_parse_boot_argn("nezha_touch_poll_us", &poll, sizeof(poll));
++	(void)PE_parse_boot_argn("nezha_touch_div", &nz.clk_div, sizeof(nz.clk_div));
++
++	nz.enabled = 1;
++	nz.irq_mode = irq ? 1 : 0;
++	nz.nohid = nohid ? 1 : 0;
++	nz.poll_us = poll ? (poll < NZ_POLL_MIN_US ? NZ_POLL_MIN_US :
++	    (poll > NZ_POLL_MAX_US ? NZ_POLL_MAX_US : poll)) : 4000;
++
++	nz.se = ml_io_map(NZ_SE_PA, NZ_SE_SIZE);
++	nz.tlmm = ml_io_map(NZ_TLMM_PA, NZ_TLMM_SIZE);
++	if (!nz.se || !nz.tlmm) {
++		printf("PANDORA NEZHA TOUCH: MMIO map failed (se %#lx tlmm %#lx)\n", nz.se, nz.tlmm);
++		return;
++	}
++	printf("PANDORA NEZHA TOUCH: SE at %#lx, TLMM at %#lx, irq gpio %u, reset gpio %u\n",
++	    nz.se, nz.tlmm, NZ_IRQ_GPIO, NZ_RST_GPIO);
++
++	if (dump) {
++		nz_dump("se", nz.se, 0, 0x100);
++		nz_dump("se", nz.se, 0x200, 0x260);
++		nz_dump("se", nz.se, 0x600, 0x6a0);
++		printf("PANDORA NEZHA TOUCH: tlmm gpio %u cfg %#x io %#x level %d; gpio %u cfg %#x io %#x\n",
++		    NZ_IRQ_GPIO, nz_rd(nz.tlmm, TLMM_CFG(NZ_IRQ_GPIO)),
++		    nz_rd(nz.tlmm, TLMM_IO(NZ_IRQ_GPIO)), nz_gpio_get(NZ_IRQ_GPIO),
++		    NZ_RST_GPIO, nz_rd(nz.tlmm, TLMM_CFG(NZ_RST_GPIO)),
++		    nz_rd(nz.tlmm, TLMM_IO(NZ_RST_GPIO)));
++	}
++
++	if (kernel_thread_start_priority(nz_thread, NULL, 80 /* PRIORITY */, &thread) ==
++	    KERN_SUCCESS) {
++		thread_deallocate(thread);
++		printf("PANDORA NEZHA TOUCH: thread started, poll %u us\n", nz.poll_us);
++	} else {
++		printf("PANDORA NEZHA TOUCH: thread start failed\n");
++	}
++}
++
++#endif /* PANDORA */
