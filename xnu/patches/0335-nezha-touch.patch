@@ -20,10 +20,10 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/dev/fuxi_perf.c			standard
 diff --git a/bsd/dev/nezha_touch.c b/bsd/dev/nezha_touch.c
 new file mode 100644
-index 0000000..558a7e7
+index 0000000..3601f52
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,668 @@
+@@ -0,0 +1,916 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -88,42 +88,89 @@ index 0000000..558a7e7
 +#define TLMM_INTR_CFG(n) (TLMM_CFG(n) + 0x8u)
 +#define TLMM_FUNC_GPIO  0u
 +
-+/* ---- Qualcomm GENI / SE registers (drivers/spi/spi-geni-qcom.c, se_geni.h).
-+ * The SPI-only ones (0x2xx) move between SoC generations, so the first boot dumps the
-+ * whole block and nz_touch_dump=1 is the authority over this table. ---- */
++/* ---- Qualcomm GENI / SE registers: the same values UniXNU's QcomGeniSpi uses
++ * (GeniSpi.h, from mainline spi-geni-qcom.c + geni-se.h). The FIFOs and their statuses sit
++ * at 0x700..0x81x, not in the 0x6xx range, and the SER clock divider is in
++ * GENI_SER_M_CLK_CFG. ---- */
 +#define GENI_CONFIG_REG         0x0000u
 +#define GENI_FORCE_DEFAULT_REG  0x0020u
 +#define GENI_OUTPUT_CTRL        0x0024u
++#define SE_GENI_CGC_CTRL        0x0028u
 +#define SE_GENI_STATUS          0x0040u
-+#define SE_GENI_S_CMD0          0x0630u
-+#define SE_GENI_S_CMD_CTRL      0x0634u
++#define GENI_SER_M_CLK_CFG      0x0048u
++#define GENI_IF_DISABLE_RO      0x0064u
++#define GENI_FW_REVISION_RO     0x0068u
++#define SE_GENI_CLK_SEL         0x007cu
++#define SE_SPI_CPHA             0x0224u
++#define SE_SPI_LOOPBACK         0x022cu
++#define SE_SPI_CPOL             0x0230u
++#define SE_SPI_DEMUX_OUTPUT_INV 0x024cu
++#define SE_SPI_DEMUX_SEL        0x0250u
++#define SE_GENI_DMA_MODE_EN     0x0258u
++#define SE_SPI_TRANS_CFG        0x025cu
++#define SE_GENI_TX_PACKING_CFG0 0x0260u
++#define SE_GENI_TX_PACKING_CFG1 0x0264u
++#define SE_SPI_WORD_LEN         0x0268u
++#define SE_SPI_TX_TRANS_LEN     0x026cu
++#define SE_SPI_RX_TRANS_LEN     0x0270u
++#define SE_GENI_RX_PACKING_CFG0 0x0284u
++#define SE_GENI_RX_PACKING_CFG1 0x0288u
 +#define SE_GENI_M_CMD0          0x0600u
-+#define SE_GENI_M_CMD_CTRL      0x0604u
-+#define SE_GENI_TX_FIFO_STATUS  0x0660u
-+#define SE_GENI_RX_FIFO_STATUS  0x0664u
-+#define SE_GENI_TX_FIFO         0x0670u
-+#define SE_GENI_RX_FIFO         0x0674u
-+#define SE_GENI_TX_WATERMARK    0x0680u
-+#define SE_GENI_RX_WATERMARK    0x0684u
-+#define SE_GENI_IOS             0x0690u
++#define SE_GENI_M_CMD_CTRL_REG  0x0604u
 +#define SE_GENI_M_IRQ_STATUS    0x0610u
 +#define SE_GENI_M_IRQ_EN        0x0614u
 +#define SE_GENI_M_IRQ_CLEAR     0x0618u
-+#define SE_GENI_S_IRQ_STATUS    0x0640u
 +#define SE_GENI_S_IRQ_EN        0x0644u
 +#define SE_GENI_S_IRQ_CLEAR     0x0648u
-+#define SE_SPI_CPHA             0x0224u
-+#define SE_SPI_CPOL             0x0228u
-+#define SE_SPI_DEMUX_SEL        0x0230u
-+#define SE_SPI_CS_CONTROL       0x0238u
-+#define SE_SPI_CLK_CFG          0x0240u   /* SER clock divider; verify by dump */
++#define SE_GENI_TX_FIFOn        0x0700u
++#define SE_GENI_RX_FIFOn        0x0780u
++#define SE_GENI_TX_FIFO_STATUS  0x0800u
++#define SE_GENI_RX_FIFO_STATUS  0x0804u
++#define SE_GENI_TX_WATERMARK_REG 0x080cu
++#define SE_GENI_RX_WATERMARK_REG 0x0810u
++#define SE_GENI_RX_RFR_WATERMARK_REG 0x0814u
++#define SE_IRQ_EN               0x0e1cu
++#define SE_GSI_EVENT_EN         0x0e18u
++#define SE_HW_PARAM_0           0x0e24u
 +
-+#define SE_GENI_STATUS_M_GENI_CMD_ACTIVE (1u << 0)
-+#define SE_GENI_STATUS_S_GENI_CMD_ACTIVE (1u << 1)
-+#define SE_GENI_STATUS_M_CMD_OVERRUN     (1u << 4)
-+#define SE_GENI_TX_FIFO_NOT_EMPTY        (1u << 0)
-+#define SE_GENI_RX_FIFO_NOT_EMPTY        (1u << 0)
-+#define SE_GENI_RX_LAST_BYTE             (1u << 1)
++/* field values */
++#define GENI_FORCE_DEFAULT      (1u << 0)
++#define GENI_SER_CLK_EN         (1u << 0)
++#define GENI_CLK_DIV_SHIFT      4
++#define GENI_CLK_DIV_MAX        0xfffu
++#define GENI_DEFAULT_CGC_EN     0x7fu
++#define GENI_DEFAULT_IO_OUTPUT_CTRL 0x7fu
++#define GENI_M_OPCODE_SHIFT     27
++#define GENI_M_PARAMS_MASK      0x7ffffffu
++#define GENI_M_CMD_TX_ONLY      1u
++#define GENI_M_CMD_RX_ONLY      2u
++#define GENI_STATUS_M_ACTIVE    (1u << 0)
++#define GENI_STATUS_M_CMD_OVERRUN (1u << 4)
++#define GENI_TRANS_LEN_MASK     0xffffffu
++#define GENI_WORD_LEN_MIN       4
++#define GENI_CS_TOGGLE          (1u << 1)
++#define GENI_M_CMD_DONE         (1u << 0)
++#define GENI_M_CMD_OVERRUN      (1u << 1)
++#define GENI_M_ILLEGAL_CMD      (1u << 2)
++#define GENI_M_CMD_FAILURE      (1u << 3)
++#define GENI_M_RX_FIFO_RD_ERR   (1u << 24)
++#define GENI_M_RX_FIFO_WR_ERR   (1u << 25)
++#define GENI_M_RX_FIFO_WATERMARK (1u << 26)
++#define GENI_M_RX_FIFO_LAST     (1u << 27)
++#define GENI_M_TX_FIFO_RD_ERR   (1u << 28)
++#define GENI_M_TX_FIFO_WR_ERR   (1u << 29)
++#define GENI_M_ERRORS           (GENI_M_CMD_OVERRUN | GENI_M_ILLEGAL_CMD | GENI_M_CMD_FAILURE | \
++                                 GENI_M_RX_FIFO_RD_ERR | GENI_M_RX_FIFO_WR_ERR | \
++                                 GENI_M_TX_FIFO_RD_ERR | GENI_M_TX_FIFO_WR_ERR)
++#define GENI_RX_LAST            (1u << 31)
++#define GENI_RX_LAST_VALID_SHIFT 28
++#define GENI_RX_LAST_VALID_MASK 7u
++#define GENI_RX_WC_MASK         0x1ffffffu
++#define GENI_PACK_START_SHIFT   5
++#define GENI_PACK_DIR_SHIFT     4
++#define GENI_PACK_LEN_SHIFT     1
++#define GENI_PACK_STOP          (1u << 0)
++#define GENI_PACK_VECTOR_SHIFT  10
 +
 +/* ---- TCM (TouchComm) ---- */
 +#define TCM_CMD_IDENTIFY            0x02u
@@ -280,64 +327,262 @@ index 0000000..558a7e7
 +	}
 +}
 +
-+/* ---- SPI over the GENI SE: byte-wise, polled, 8-bit frames, mode 0 ---- */
++/* ---- SPI over the GENI SE: the sequence and the register map are taken from UniXNU's
++ * QcomGeniSpi (GeniSpi.c/GeniSpi.h, itself the mainline spi-geni-qcom/geni-se order), not
++ * guessed: FIFOs at 0x700/0x780, statuses at 0x800/0x804, CPOL at 0x230, the SER clock
++ * divider in GENI_SER_M_CLK_CFG (0x48), and 8-bit words packed four to a FIFO word. ---- */
 +
-+static int
-+nz_spi_wait_tx_room(void)
++static uint32_t
++nz_fifo_depth(void)
 +{
-+	for (int i = 0; i < 10000; i++) {
-+		if (!(nz_rd(nz.se, SE_GENI_TX_FIFO_STATUS) & SE_GENI_TX_FIFO_NOT_EMPTY)) {
-+			return 0;
-+		}
-+		nz_sleep_us(10);
-+	}
-+	return ETIMEDOUT;
++	uint32_t hw = nz_rd(nz.se, SE_HW_PARAM_0);
++	uint32_t depth = (hw & 0xff0000u) >> 16;
++
++	return depth ? depth : 8;
 +}
 +
-+static int
-+nz_spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
++static uint32_t
++nz_fifo_width(void)
 +{
-+	for (uint32_t i = 0; i < len; i++) {
-+		uint32_t byte = tx ? tx[i] : 0xffu;
-+		if (nz_spi_wait_tx_room()) {
-+			printf("PANDORA NEZHA TOUCH: TX FIFO stuck at byte %u\n", i);
-+			return ETIMEDOUT;
-+		}
-+		nz_wr(nz.se, SE_GENI_TX_FIFO, byte);
-+		for (int w = 0; w < 2000; w++) {
-+			if (nz_rd(nz.se, SE_GENI_RX_FIFO_STATUS) & SE_GENI_RX_FIFO_NOT_EMPTY) {
-+				uint32_t v = nz_rd(nz.se, SE_GENI_RX_FIFO);
-+				if (rx) {
-+					rx[i] = (uint8_t)(v & 0xffu);
-+				}
-+				break;
-+			}
-+			nz_sleep_us(5);
-+		}
-+	}
-+	return 0;
++	uint32_t width = (nz_rd(nz.se, SE_HW_PARAM_0) >> 24) & 0x3fu;
++
++	return width ? width : 32;
++}
++
++static void
++nz_irq_clear(void)
++{
++	nz_wr(nz.se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
++	nz_wr(nz.se, SE_GENI_S_IRQ_CLEAR, 0xffffffffu);
++}
++
++/* 8-bit words, four per FIFO word, MSB first inside each byte (GeniSpi.c config_packing). */
++static void
++nz_config_packing(void)
++{
++	/* Four vectors of one byte each: start 7, dir msb, len 7. */
++	uint32_t vec = (7u << GENI_PACK_START_SHIFT) | (1u << GENI_PACK_DIR_SHIFT) |
++	    (7u << GENI_PACK_LEN_SHIFT);
++	uint32_t cfg0 = vec | (vec << GENI_PACK_VECTOR_SHIFT);
++	uint32_t cfg1 = vec | (vec << GENI_PACK_VECTOR_SHIFT);
++
++	cfg0 |= (1u << GENI_PACK_STOP);   /* the stop bit sits in the last vector of cfg1's low half */
++	nz_wr(nz.se, SE_GENI_TX_PACKING_CFG0, cfg0 & ~(1u << GENI_PACK_STOP));
++	nz_wr(nz.se, SE_GENI_TX_PACKING_CFG1, cfg1 | (1u << GENI_PACK_STOP));
++	nz_wr(nz.se, SE_GENI_RX_PACKING_CFG0, cfg0 & ~(1u << GENI_PACK_STOP));
++	nz_wr(nz.se, SE_GENI_RX_PACKING_CFG1, cfg1 | (1u << GENI_PACK_STOP));
 +}
 +
 +static int
 +nz_spi_init(void)
 +{
-+	/* Mode 0, 8-bit, CS held by the controller for the whole transaction. */
++	uint32_t depth = nz_fifo_depth();
++	uint32_t width = nz_fifo_width();
++	uint32_t div = nz.clk_div;
++
++	nz_wr(nz.se, GENI_FORCE_DEFAULT_REG, GENI_FORCE_DEFAULT);
++	nz_wr(nz.se, SE_GENI_CGC_CTRL, GENI_DEFAULT_CGC_EN);
++	nz_wr(nz.se, GENI_OUTPUT_CTRL, GENI_DEFAULT_IO_OUTPUT_CTRL);
++	nz_irq_clear();
++
++	if (width != 32) {
++		printf("PANDORA NEZHA TOUCH: FIFO width %u bits (want 32), FIFO mode still tried\n", width);
++	}
++	nz_config_packing();
++	nz_wr(nz.se, SE_SPI_WORD_LEN, (8u - GENI_WORD_LEN_MIN) & 0x3ffu);
++	nz_wr(nz.se, SE_GENI_DMA_MODE_EN, 0);                    /* FIFO mode */
++	nz_wr(nz.se, SE_GENI_RX_WATERMARK_REG, depth - 3);
++	nz_wr(nz.se, SE_GENI_RX_RFR_WATERMARK_REG, depth - 2);
++	nz_wr(nz.se, SE_GENI_TX_WATERMARK_REG, depth - 1);
 +	nz_wr(nz.se, SE_SPI_CPHA, 0);
 +	nz_wr(nz.se, SE_SPI_CPOL, 0);
-+	if (nz.clk_div) {
-+		nz_wr(nz.se, SE_SPI_CLK_CFG, nz.clk_div);
++	nz_wr(nz.se, SE_SPI_TRANS_CFG, nz_rd(nz.se, SE_SPI_TRANS_CFG) & ~GENI_CS_TOGGLE);
++	if (div) {
++		nz_wr(nz.se, GENI_SER_M_CLK_CFG, ((div & GENI_CLK_DIV_MAX) << GENI_CLK_DIV_SHIFT) |
++		    GENI_SER_CLK_EN);
 +	}
-+	nz_wr(nz.se, SE_GENI_TX_WATERMARK, 1);
-+	nz_wr(nz.se, SE_GENI_RX_WATERMARK, 1);
-+	nz_wr(nz.se, SE_GENI_M_IRQ_EN, 0);
-+	nz_wr(nz.se, SE_GENI_S_IRQ_EN, 0);
-+	nz_wr(nz.se, GENI_FORCE_DEFAULT_REG, 1);
++	nz_wr(nz.se, SE_GENI_M_IRQ_EN, GENI_M_CMD_DONE | GENI_M_RX_FIFO_WATERMARK |
++	    GENI_M_RX_FIFO_LAST | GENI_M_ERRORS);
 +
-+	printf("PANDORA NEZHA TOUCH: SE status %#x ios %#x clk_cfg %#x cpha %#x cpol %#x\n",
-+	    nz_rd(nz.se, SE_GENI_STATUS), nz_rd(nz.se, SE_GENI_IOS),
-+	    nz_rd(nz.se, SE_SPI_CLK_CFG), nz_rd(nz.se, SE_SPI_CPHA),
-+	    nz_rd(nz.se, SE_SPI_CPOL));
++	printf("PANDORA NEZHA TOUCH: SE status %#x fw_rev %#x if_disable %#x hw0 %#x "
++	    "(depth %u, width %u) clk_cfg %#x div %u\n",
++	    nz_rd(nz.se, SE_GENI_STATUS), nz_rd(nz.se, GENI_FW_REVISION_RO),
++	    nz_rd(nz.se, GENI_IF_DISABLE_RO), nz_rd(nz.se, SE_HW_PARAM_0), depth, width,
++	    nz_rd(nz.se, GENI_SER_M_CLK_CFG), div);
 +	return 0;
++}
++
++/* Command done / error poll on the master IRQ status. */
++static int
++nz_wait_cmd(uint32_t timeout_us)
++{
++	uint32_t waited = 0;
++
++	for (;;) {
++		uint32_t st = nz_rd(nz.se, SE_GENI_M_IRQ_STATUS);
++
++		if (st & GENI_M_ERRORS) {
++			nz_wr(nz.se, SE_GENI_M_IRQ_CLEAR, st);
++			printf("PANDORA NEZHA TOUCH: SE error irq %#x\n", st & GENI_M_ERRORS);
++			return EIO;
++		}
++		if (st & GENI_M_CMD_DONE) {
++			nz_wr(nz.se, SE_GENI_M_IRQ_CLEAR, st);
++			return 0;
++		}
++		if (waited >= timeout_us) {
++			printf("PANDORA NEZHA TOUCH: SE cmd timeout, status %#x irq %#x\n",
++			    nz_rd(nz.se, SE_GENI_STATUS), st);
++			return ETIMEDOUT;
++		}
++		nz_sleep_us(20);
++		waited += 20;
++	}
++}
++
++static void
++nz_fifo_push(const uint8_t *p, size_t n)
++{
++	for (size_t i = 0; i < n; ) {
++		uint32_t word = 0;
++		size_t take = (n - i) < 4 ? (n - i) : 4;
++
++		for (size_t j = 0; j < take; j++) {
++			word |= (uint32_t)p[i + j] << (8 * j);
++		}
++		nz_wr(nz.se, SE_GENI_TX_FIFOn, word);
++		i += take;
++	}
++}
++
++static void
++nz_fifo_pop(uint8_t *p, size_t n)
++{
++	for (size_t i = 0; i < n; ) {
++		uint32_t word = nz_rd(nz.se, SE_GENI_RX_FIFOn);
++		size_t take = (n - i) < 4 ? (n - i) : 4;
++
++		for (size_t j = 0; j < take; j++) {
++			p[i + j] = (uint8_t)(word >> (8 * j));
++		}
++		i += take;
++	}
++}
++
++/* Start one command; opcode is GENI_M_CMD_TX_ONLY or GENI_M_CMD_RX_ONLY, len in bytes. */
++static int
++nz_spi_cmd(uint32_t opcode, uint32_t len)
++{
++	for (int i = 0; i < 200; i++) {
++		if (!(nz_rd(nz.se, SE_GENI_STATUS) & GENI_STATUS_M_ACTIVE)) {
++			break;
++		}
++		nz_sleep_us(20);
++	}
++	nz_wr(nz.se, opcode == GENI_M_CMD_TX_ONLY ? SE_SPI_TX_TRANS_LEN : SE_SPI_RX_TRANS_LEN,
++	    len & GENI_TRANS_LEN_MASK);
++	nz_wr(nz.se, SE_GENI_M_CMD0, (opcode << GENI_M_OPCODE_SHIFT) | (len & GENI_M_PARAMS_MASK));
++	return 0;
++}
++
++static int
++nz_spi_write(const uint8_t *tx, size_t len)
++{
++	uint32_t done = 0;
++
++	nz_irq_clear();
++	nz_spi_cmd(GENI_M_CMD_TX_ONLY, (uint32_t)len);
++	while (done < len) {
++		uint32_t depth = nz_fifo_depth();
++		uint32_t room = depth - 1;
++		size_t take = (len - done) < room ? (len - done) : room;
++
++		nz_fifo_push(tx + done, take);
++		done += (uint32_t)take;
++		if (done < len) {
++			nz_sleep_us(20);
++		}
++	}
++	return nz_wait_cmd(20000);
++}
++
++static int
++nz_spi_read(uint8_t *rx, size_t len)
++{
++	uint32_t done = 0;
++	int error = nz_spi_cmd(GENI_M_CMD_RX_ONLY, (uint32_t)len);
++
++	if (error) {
++		return error;
++	}
++	while (done < len) {
++		uint32_t st = nz_rd(nz.se, SE_GENI_RX_FIFO_STATUS);
++		size_t words = (size_t)(st & GENI_RX_WC_MASK);
++		size_t bytes = words * 4;
++		size_t take;
++
++		if (st & GENI_RX_LAST) {
++			unsigned valid = (st >> GENI_RX_LAST_VALID_SHIFT) & GENI_RX_LAST_VALID_MASK;
++
++			if (valid && valid < 4 && bytes >= 4) {
++				bytes -= 4 - valid;
++			}
++		}
++		if (bytes == 0) {
++			if (done >= len) {
++				break;
++			}
++			nz_sleep_us(20);
++			continue;
++		}
++		take = (len - done) < bytes ? (len - done) : bytes;
++		nz_fifo_pop(rx + done, take);
++		if (bytes > take) {
++			/* Drain what we asked for beyond the caller's buffer. */
++			uint8_t sink[4];
++
++			for (size_t left = bytes - take; left > 0; left -= 4) {
++				nz_fifo_pop(sink, left < 4 ? left : 4);
++			}
++		}
++		done += (uint32_t)take;
++	}
++	return nz_wait_cmd(20000);
++}
++
++/* One transaction the way the TCM needs it: write the frame, then clock the answer back. */
++static int
++nz_spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
++{
++	int error;
++
++	if (tx) {
++		error = nz_spi_write(tx, len);
++		if (error) {
++			return error;
++		}
++	}
++	if (rx) {
++		error = nz_spi_read(rx, len);
++		if (error) {
++			return error;
++		}
++	}
++	return 0;
++}
++
++static int
++nz_spi_txrx(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len)
++{
++	int error = nz_spi_write(tx, tx_len);
++
++	if (error) {
++		return error;
++	}
++	if (!rx || !rx_len) {
++		return 0;
++	}
++	return nz_spi_read(rx, rx_len);
 +}
 +
 +/* ---- TCM framing ---- */
@@ -370,8 +615,11 @@ index 0000000..558a7e7
 +static int
 +nz_tcm_read(uint8_t *out, uint32_t *out_len)
 +{
++	static const uint8_t ff[TCM_MAX_READ + TCM_HDR_BYTES + TCM_CRC_BYTES] = {
++		[0 ... sizeof(ff) - 1] = 0xff
++	};
 +	uint8_t hdr[TCM_HDR_BYTES];
-+	int error = nz_spi_xfer(NULL, hdr, sizeof(hdr));
++	int error = nz_spi_txrx(ff, sizeof(hdr), hdr, sizeof(hdr));
 +	if (error) {
 +		return error;
 +	}
@@ -384,13 +632,13 @@ index 0000000..558a7e7
 +		return EIO;
 +	}
 +	if (len) {
-+		error = nz_spi_xfer(NULL, out, len);
++		error = nz_spi_txrx(ff, len, out, len);
 +		if (error) {
 +			return error;
 +		}
 +	}
 +	uint8_t crc[TCM_CRC_BYTES];
-+	error = nz_spi_xfer(NULL, crc, nz.proto == 2 ? 1 : 2);
++	error = nz_spi_txrx(ff, nz.proto == 2 ? 1 : 2, crc, nz.proto == 2 ? 1 : 2);
 +	if (error) {
 +		return error;
 +	}
