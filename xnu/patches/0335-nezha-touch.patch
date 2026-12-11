@@ -20,10 +20,10 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/dev/fuxi_perf.c			standard
 diff --git a/bsd/dev/nezha_touch.c b/bsd/dev/nezha_touch.c
 new file mode 100644
-index 0000000..bab808f
+index 0000000..9989cfc
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1237 @@
+@@ -0,0 +1,1241 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -1241,9 +1241,13 @@ index 0000000..bab808f
 +	    nz.se, nz.tlmm, NZ_IRQ_GPIO, NZ_RST_GPIO);
 +
 +	if (dump) {
-+		nz_dump("se", nz.se, 0, 0x100);
-+		nz_dump("se", nz.se, 0x200, 0x260);
-+		nz_dump("se", nz.se, 0x600, 0x6a0);
++		nz_dump("se", nz.se, 0, 0x100);          /* status, clk, if_disable, fw rev   */
++		nz_dump("se", nz.se, 0x200, 0x2a0);      /* SPI: CPHA, CPOL, trans, packing   */
++		nz_dump("se", nz.se, 0x600, 0x620);      /* master command + IRQ status       */
++		nz_dump("se", nz.se, 0x700, 0x710);      /* TX FIFO                           */
++		nz_dump("se", nz.se, 0x780, 0x790);      /* RX FIFO                           */
++		nz_dump("se", nz.se, 0x800, 0x820);      /* FIFO statuses + watermarks        */
++		nz_dump("se", nz.se, 0xe20, 0xe30);      /* HW_PARAM_0: depth and width       */
 +		printf("PANDORA NEZHA TOUCH: tlmm gpio %u cfg %#x io %#x level %d; gpio %u cfg %#x io %#x\n",
 +		    NZ_IRQ_GPIO, nz_rd(nz.tlmm, TLMM_CFG(NZ_IRQ_GPIO)),
 +		    nz_rd(nz.tlmm, TLMM_IO(NZ_IRQ_GPIO)), nz_gpio_get(NZ_IRQ_GPIO),
