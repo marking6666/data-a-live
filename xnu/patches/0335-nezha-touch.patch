@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1557 @@
+@@ -0,0 +1,1562 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -793,6 +793,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +static int
 +nz_spi_txrx(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len)
 +{
++	NZ_STEP("PANDORA NEZHA TOUCH: trace t1 txrx %u/%u\n", (unsigned)tx_len, (unsigned)rx_len);
 +	if (rx && rx_len && tx_len != rx_len) {
 +		int error = nz_spi_gpi(tx, NULL, (unsigned)tx_len);
 +
@@ -868,6 +869,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +static int
 +nz_tcm_write(uint8_t cmd, const uint8_t *pl, uint32_t n)
 +{
++	NZ_STEP("PANDORA NEZHA TOUCH: trace w1 write cmd %#x n %u\n", cmd, n);
 +	uint8_t b[64];
 +	uint32_t size;
 +
@@ -887,6 +889,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +		b[size++] = (uint8_t)c;
 +		b[size++] = (uint8_t)(c >> 8);
 +	}
++	NZ_STEP("PANDORA NEZHA TOUCH: trace w2 frame %u, txrx\n", size);
 +	return nz_spi_txrx(b, size, NULL, 0);
 +}
 +
@@ -1049,11 +1052,13 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +static int
 +nz_tcm_detect(void)
 +{
++	NZ_STEP("PANDORA NEZHA TOUCH: trace d1 enter detect\n");
 +	for (int crc = 1; crc >= 0; crc--) {
 +		uint8_t code = 0;
 +		int error;
 +
 +		nz_tc.crc = crc;
++		NZ_STEP("PANDORA NEZHA TOUCH: trace d2 crc %d\n", crc);
 +	
 +		error = nz_tcm_command(NZ_CMD_IDENTIFY, NULL, 0, &code);
 +		if (!error && nz_tc.msg_len >= 26) {
