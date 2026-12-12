@@ -31,11 +31,10 @@ and the boot coexist; 0 or absent keeps the old 1 GiB.
  		uint64_t t0 = mach_absolute_time(), ns;
  		gpu_pool_va = gpu_contig(want, &gpu_pool_pa);
  		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
-@@ -3937,6 +3938,17 @@
+@@ -3937,6 +3938,16 @@
  	(void)arg;
  	(void)result;
  	(void)PE_parse_boot_argn("pandora_gpu", &level, sizeof(level));
-+
 +	{
 +		uint32_t pool_mib = 0;
 +
