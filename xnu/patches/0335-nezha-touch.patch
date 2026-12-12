@@ -203,7 +203,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +
 +/* A panic's own log flush fails (it returns 0), so every step print is made durable here:
 +   the line that survives the next crash is the step that crashed it. */
-+#define NZ_STEP(...) do { printf(__VA_ARGS__); (void)pandora_log_flush_now(); } while (0)
++#define NZ_STEP(...) do { printf(__VA_ARGS__); nz_sleep_us(3000); (void)pandora_log_flush_now(); } while (0)
 +extern void sweet_hid_touch(int finger, int down, int x, int y);
 +extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation,
 +    void *parameter, uint8_t priority, thread_t *new_thread);
@@ -1442,7 +1442,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	if (nz_spi_init_gpi()) {
 +		return EIO;
 +	}
-+	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 5: identify\n");
++	printf("PANDORA NEZHA TOUCH: bring-up 5: identify\n");
 +
 +	if (nz_tcm_detect()) {
 +		printf("PANDORA NEZHA TOUCH: no answer on SPI GENI, giving up\n");
