@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1583 @@
+@@ -0,0 +1,1593 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -203,7 +203,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +
 +/* A panic's own log flush fails (it returns 0), so every step print is made durable here:
 +   the line that survives the next crash is the step that crashed it. */
-+#define NZ_STEP(...) do { printf(__VA_ARGS__); nz_sleep_us(3000); (void)pandora_log_flush_now(); } while (0)
++#define NZ_STEP(...) do { printf(__VA_ARGS__); if (nz.flush_each) { nz_sleep_us(3000); (void)pandora_log_flush_now(); } } while (0)
 +extern void sweet_hid_touch(int finger, int down, int x, int y);
 +extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation,
 +    void *parameter, uint8_t priority, thread_t *new_thread);
@@ -218,6 +218,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	int       noreset;
 +	int       nospi;
 +	int       noclk;
++	int       flush_each;
 +	uint32_t  poll_us;
 +	uint32_t  clk_div;
 +	uint32_t  proto;             /* 1 = TouchComm v1 (CRC-16), 2 = v2 (CRC-6) */
@@ -1452,11 +1453,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	if (nz_spi_init_gpi()) {
 +		return EIO;
 +	}
-+	printf("PANDORA NEZHA TOUCH: bring-up 5: identify (delay %u ms)\n", nz.delay_ms);
-+	if (nz.delay_ms) {
-+		nz_sleep_us((uint64_t)nz.delay_ms * 1000u);
-+		printf("PANDORA NEZHA TOUCH: bring-up 5: delay done, calling detect\n");
-+	}
++	printf("PANDORA NEZHA TOUCH: bring-up 5: identify\n");
 +
 +	if (nz_tcm_detect()) {
 +		printf("PANDORA NEZHA TOUCH: no answer on SPI GENI, giving up\n");
@@ -1474,6 +1471,13 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	(void)arg;
 +	(void)result;
 +
++	if (nz.flush_each) {
++		printf("PANDORA NEZHA TOUCH: per-step log flush on\n");
++	}
++	if (nz.delay_ms) {
++		printf("PANDORA NEZHA TOUCH: bring-up in %u ms\n", nz.delay_ms);
++		nz_sleep_us((uint64_t)nz.delay_ms * 1000u);
++	}
 +	if (nz_bringup()) {
 +		return;
 +	}
@@ -1555,6 +1559,12 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +
 +				(void)PE_parse_boot_argn("nezha_touch_noclk", &noclk, sizeof(noclk));
 +				nz.noclk = noclk ? 1 : 0;
++				{
++					uint32_t fe = 0;
++
++					(void)PE_parse_boot_argn("nezha_touch_flush", &fe, sizeof(fe));
++					nz.flush_each = fe ? 1 : 0;
++				}
 +			}
 +		}
 +	}
