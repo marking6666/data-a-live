@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1371 @@
+@@ -0,0 +1,1389 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -1239,10 +1239,28 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	}
 +	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 2: gpio in\n");
 +	nz_gpio_dir_in(NZ_IRQ_GPIO);
-+	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 3: reset%s\n", nz.noreset ? " (skipped)" : "");
++	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 3: reset, noreset %d\n", nz.noreset);
 +	if (!nz.noreset) {
-+		nz_reset();
++		NZ_STEP("PANDORA NEZHA TOUCH: reset a: read cfg\n");
++		{
++			uint32_t cfg = nz_rd(nz.tlmm, TLMM_CFG(NZ_RST_GPIO));
++
++			NZ_STEP("PANDORA NEZHA TOUCH: reset b: cfg %#x\n", cfg);
++			if (!(cfg & 0x200u)) {
++				NZ_STEP("PANDORA NEZHA TOUCH: reset c: not an output, skipped\n");
++			} else {
++				NZ_STEP("PANDORA NEZHA TOUCH: reset d: drive low\n");
++				nz_wr(nz.tlmm, TLMM_IO(NZ_RST_GPIO), 0);
++				NZ_STEP("PANDORA NEZHA TOUCH: reset e: sleep\n");
++				nz_sleep_us(10000);
++				NZ_STEP("PANDORA NEZHA TOUCH: reset f: drive high\n");
++				nz_wr(nz.tlmm, TLMM_IO(NZ_RST_GPIO), 2);
++				nz_sleep_us(200000);
++				NZ_STEP("PANDORA NEZHA TOUCH: reset g: done\n");
++			}
++		}
 +	}
++	NZ_STEP("PANDORA NEZHA TOUCH: after reset\n");
 +	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 4: spi init\n");
 +	if (nz.nospi) {
 +		NZ_STEP("PANDORA NEZHA TOUCH: spi init skipped\n");
