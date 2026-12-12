@@ -1,26 +1,21 @@
 NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE (patch 0335).
 
 The 17 Ultra reports synaptics,tcm-spi on qcom,spi-geni @0x1a80000 (15 MHz, mode 0,
-ATTN on TLMM GPIO 158, reset on GPIO 66, panel 1200x2608). The 17 Pro driver talks
-TouchComm over GPI DMA to an S3910, so this is a new driver: SPI GENI byte transport,
-TCM v1 (CRC-16) / v2 (CRC-6) framing, IDENTIFY / GET_APPLICATION_INFO,
-GET_TOUCH_REPORT_CONFIG, ENABLE_REPORT, report parsing, 1200x2608 -> 1125x2436
-mapping, and the same SweetHIDTouch hand-off. Off unless nezha_touch=1.
+ATTN on TLMM GPIO 158, reset on GPIO 66, panel 1200x2608). New driver: SPI GENI byte
+transport with the register map from UniXNU QcomGeniSpi, TouchComm v1 framing as
+pandora_touch.c speaks it, report decoding through the panel config blob, THP raw
+frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 
-diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -113,6 +113,7 @@ bsd/dev/pandora_touch.c			standard
+@@ -112,6 +112,7 @@
+ bsd/dev/pandora_touch.c			standard
  bsd/dev/pandora_amp.c			standard
- bsd/dev/pandora_selftest.c		standard
- bsd/dev/pandora_adsp.c		standard
- bsd/dev/pandora_files.c		standard
+ bsd/dev/pandora_csfw.c			standard
 +bsd/dev/nezha_touch.c			standard
- bsd/dev/fuxi_adreno.c			standard
- bsd/dev/fuxi_perf.c			standard
-diff --git a/bsd/dev/nezha_touch.c b/bsd/dev/nezha_touch.c
-new file mode 100644
-index 0000000..9989cfc
+ bsd/dev/pandora_gpi.c			standard
+ bsd/dev/pandora_therm.c			standard
+ bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
 @@ -0,0 +1,1241 @@
