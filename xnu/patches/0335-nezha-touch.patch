@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1355 @@
+@@ -0,0 +1,1371 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -196,6 +196,11 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +#define NZ_POLL_MAX_US  50000u
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern int pandora_log_flush_now(void);   /* bsd/dev/sweet_ufs.c */
++
++/* A panic's own log flush fails (it returns 0), so every step print is made durable here:
++   the line that survives the next crash is the step that crashed it. */
++#define NZ_STEP(...) do { printf(__VA_ARGS__); (void)pandora_log_flush_now(); } while (0)
 +extern void sweet_hid_touch(int finger, int down, int x, int y);
 +extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation,
 +    void *parameter, uint8_t priority, thread_t *new_thread);
@@ -208,6 +213,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	int       irq_mode;
 +	int       nohid;
 +	int       noreset;
++	int       nospi;
 +	uint32_t  poll_us;
 +	uint32_t  clk_div;
 +	uint32_t  proto;             /* 1 = TouchComm v1 (CRC-16), 2 = v2 (CRC-6) */
@@ -444,9 +450,9 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	uint32_t width = nz_fifo_width();
 +	uint32_t div = nz.clk_div;
 +
-+	printf("PANDORA NEZHA TOUCH: spi init: first write\n");
++	NZ_STEP("PANDORA NEZHA TOUCH: spi init: a force default\n");
 +	nz_wr(nz.se, GENI_FORCE_DEFAULT_REG, GENI_FORCE_DEFAULT);
-+	printf("PANDORA NEZHA TOUCH: spi init: force default ok\n");
++	NZ_STEP("PANDORA NEZHA TOUCH: spi init: b cgc/output/irq\n");
 +	nz_wr(nz.se, SE_GENI_CGC_CTRL, GENI_DEFAULT_CGC_EN);
 +	nz_wr(nz.se, GENI_OUTPUT_CTRL, GENI_DEFAULT_IO_OUTPUT_CTRL);
 +	nz_irq_clear();
@@ -1227,29 +1233,33 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +nz_bringup(void)
 +{
 +
-+	printf("PANDORA NEZHA TOUCH: bring-up 1: clocks\n");
++	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 1: clocks\n");
 +	if (nz_clocks()) {
 +		return EIO;
 +	}
-+	printf("PANDORA NEZHA TOUCH: bring-up 2: gpio in\n");
++	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 2: gpio in\n");
 +	nz_gpio_dir_in(NZ_IRQ_GPIO);
-+	printf("PANDORA NEZHA TOUCH: bring-up 3: reset%s\n", nz.noreset ? " (skipped)" : "");
++	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 3: reset%s\n", nz.noreset ? " (skipped)" : "");
 +	if (!nz.noreset) {
 +		nz_reset();
 +	}
-+	printf("PANDORA NEZHA TOUCH: bring-up 4: spi init\n");
++	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 4: spi init\n");
++	if (nz.nospi) {
++		NZ_STEP("PANDORA NEZHA TOUCH: spi init skipped\n");
++		return EIO;
++	}
 +	if (nz_spi_init()) {
 +		return EIO;
 +	}
-+	printf("PANDORA NEZHA TOUCH: bring-up 5: identify\n");
++	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 5: identify\n");
 +
 +	if (nz_tcm_detect()) {
 +		printf("PANDORA NEZHA TOUCH: no answer on SPI GENI, giving up\n");
 +		return EIO;
 +	}
-+	printf("PANDORA NEZHA TOUCH: bring-up 6: config\n");
++	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 6: config\n");
 +	nz_tcm_config();
-+	printf("PANDORA NEZHA TOUCH: bring-up 7: report loop\n");
++	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 7: report loop\n");
 +	return 0;
 +}
 +
@@ -1329,6 +1339,12 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +		(void)PE_parse_boot_argn("nezha_touch_reset", &dore, sizeof(dore));
 +		nz.noreset = dore ? 0 : 1;   /* the pulse hung the boot: opt-in, not opt-out */
 +		(void)noreset;
++		{
++			uint32_t nospi = 0;
++
++			(void)PE_parse_boot_argn("nezha_touch_nospi", &nospi, sizeof(nospi));
++			nz.nospi = nospi ? 1 : 0;
++		}
 +	}
 +	nz.poll_us = poll ? (poll < NZ_POLL_MIN_US ? NZ_POLL_MIN_US :
 +	    (poll > NZ_POLL_MAX_US ? NZ_POLL_MAX_US : poll)) : 4000;
