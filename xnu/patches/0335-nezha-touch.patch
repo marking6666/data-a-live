@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1546 @@
+@@ -0,0 +1,1548 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -198,6 +198,8 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +extern int pandora_log_flush_now(void);   /* bsd/dev/sweet_ufs.c */
++extern ppnum_t pmap_find_phys(pmap_t, unsigned long long);   /* pmap.h hides it from this TU */
++void nezha_touch_init(void);
 +
 +/* A panic's own log flush fails (it returns 0), so every step print is made durable here:
 +   the line that survives the next crash is the step that crashed it. */
