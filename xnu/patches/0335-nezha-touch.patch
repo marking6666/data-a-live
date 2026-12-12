@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1548 @@
+@@ -0,0 +1,1553 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -233,7 +233,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	vm_offset_t smmu;             /* apps SMMU                 */
 +	vm_offset_t dma;              /* 4 KiB DMA page            */
 +	uint64_t  dma_pa;
-+	unsigned  wp[2], evrp, level, logs;
++	unsigned  wp[2], evrp, level, logs, gpi_calls;
 +	int       dead;
 +	uint8_t   config[256];
 +	uint32_t  config_len;
@@ -477,27 +477,16 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	return EIO;
 +}
 +
-+/* Stream matches for the GPI and the QUP, pointing where UFS's 0x60 points. */
++/* The QUP's stream IDs from the device tree (iommus = <&apps_smmu 0x523 0>, and 0x536 for
++ * the neighbouring SE block). Translation is not what we need — our DMA page is physically
++ * contiguous below 36 bits — so the streams are set to bypass; copying UFS's S2CR gave 0,
++ * which is TYPE fault and faults the SE's first access. */
 +static int
 +nz_smmu_setup(void)
 +{
 +	static const uint16_t sid[] = {0x536, 0x523};
-+	uint32_t nsmr = nz_rd(nz.smmu, 0x20) & 0xff, s2cr = 0;
-+	int found = 0;
++	uint32_t nsmr = nz_rd(nz.smmu, 0x20) & 0xff;
 +
-+	for (unsigned i = 0; i < nsmr; i++) {
-+		uint32_t smr = nz_rd(nz.smmu, 0x800 + 4 * i);
-+
-+		if ((smr & 0x80000000u) && ((0x60u ^ smr) & ~(smr >> 16) & 0x7fff) == 0) {
-+			s2cr = nz_rd(nz.smmu, 0xc00 + 4 * i);
-+			found = 1;
-+			break;
-+		}
-+	}
-+	if (!found || ((s2cr >> 16) & 3) != 0) {
-+		printf("PANDORA NEZHA TOUCH: no UFS stream match to copy (s2cr %#x)\n", s2cr);
-+		return ENODEV;
-+	}
 +	for (unsigned j = 0; j < 2; j++) {
 +		unsigned freei = ~0u, i;
 +
@@ -510,19 +499,21 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +				}
 +				continue;
 +			}
-+			if (((sid[j] ^ smr) & ~(smr >> 16) & 0x7fff) == 0) {
++			if ((smr & 0xffffu) == sid[j]) {
 +				break;
 +			}
 +		}
 +		if (i < nsmr) {
++			printf("PANDORA NEZHA TOUCH: sid %#x already matched by SMR %u (S2CR %#x)\n",
++			    sid[j], i, nz_rd(nz.smmu, 0xc00 + 4 * i));
 +			continue;
 +		}
 +		if (freei == ~0u) {
 +			return ENOSPC;
 +		}
-+		nz_wr(nz.smmu, 0xc00 + 4 * freei, s2cr);
++		nz_wr(nz.smmu, 0xc00 + 4 * freei, 0x00010000u);   /* TYPE = bypass */
 +		nz_wr(nz.smmu, 0x800 + 4 * freei, 0x80000000u | sid[j]);
-+		printf("PANDORA NEZHA TOUCH: SMR %u = sid %#x -> S2CR %#x (as UFS)\n", freei, sid[j],
++		printf("PANDORA NEZHA TOUCH: SMR %u = sid %#x -> S2CR %#x (bypass)\n", freei, sid[j],
 +		    nz_rd(nz.smmu, 0xc00 + 4 * freei));
 +	}
 +	return 0;
@@ -711,13 +702,27 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	}
 +	nz_dma_sync(NZ_TXB_OFF, n);
 +	nz_dma_sync(NZ_RXB_OFF, n);
++	if (nz.gpi_calls == 0) {
++		NZ_STEP("PANDORA NEZHA TOUCH: xfer 1: tre %u bytes, tx %#llx rx %#llx\n", n,
++		    nz.dma_pa + NZ_TXB_OFF, nz.dma_pa + NZ_RXB_OFF);
++	}
 +	nz_tre(1, (uint32_t)nz.dma_pa + NZ_RXB_OFF, hi, n, 0x00100200u);
 +	nz_tre(0, 0x03000004u, 0, (nz.level << 16) | NZ_SPI_DIV, 0x00220001u);
 +	nz_tre(0, 3u, 0, n, 0x00200801u);
 +	nz_tre(0, (uint32_t)nz.dma_pa + NZ_TXB_OFF, hi, n, 0x00100200u);
++	if (nz.gpi_calls == 0) {
++		NZ_STEP("PANDORA NEZHA TOUCH: xfer 1: tre written, ringing\n");
++	}
 +	nz_ring_db(1);
 +	nz_ring_db(0);
++	if (nz.gpi_calls == 0) {
++		NZ_STEP("PANDORA NEZHA TOUCH: xfer 1: waiting\n");
++	}
++	nz.gpi_calls++;
 +	error = nz_gpi_wait(3u);
++	if (nz.gpi_calls == 1) {
++		NZ_STEP("PANDORA NEZHA TOUCH: xfer 1: returned %d\n", error);
++	}
 +	if (error) {
 +		if (nz.logs++ < 10) {
 +			printf("PANDORA NEZHA TOUCH: SPI over GPI failed %d (n %u), ch0 %#x ch1 %#x "
