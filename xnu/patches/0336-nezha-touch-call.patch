@@ -18,3 +18,20 @@ inside the block so the patch is one hunk with real context.
  	/* Input self-test, boot-arg pandora_selftest (bsd/dev/pandora_selftest.c). */
  	pandora_selftest_init();
  	/* Audio DSP bring-up, boot-arg pandora_adsp (bsd/dev/pandora_adsp.c). */
+@@ -2164,6 +2169,16 @@
+ 	pio.max_dev = 0;
+ }
+ 
++#if defined(PANDORA)
++/* For bsd/dev/nezha_touch.c: make the ring durable now, not at the next tick.
++ * A panic's own flush returns 0, so a crashed step would otherwise lose its line. */
++int
++pandora_log_flush_now(void)
++{
++	return pl_flush();
++}
++#endif
++
+ static void
+ pl_thread(__unused void *arg, __unused wait_result_t wr)
+ {
