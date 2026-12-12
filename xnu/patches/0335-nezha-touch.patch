@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1567 @@
+@@ -0,0 +1,1583 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -217,6 +217,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	int       nohid;
 +	int       noreset;
 +	int       nospi;
++	int       noclk;
 +	uint32_t  poll_us;
 +	uint32_t  clk_div;
 +	uint32_t  proto;             /* 1 = TouchComm v1 (CRC-16), 2 = v2 (CRC-6) */
@@ -356,6 +357,15 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	static const uint32_t branches[] = {NZ_GCC_M_AHB, NZ_GCC_S_AHB, NZ_GCC_CORE,
 +	    NZ_GCC_CORE2X};
 +
++	if (nz.noclk) {
++		/* Read-only: the vote below rewrites gpll0_vote, which the GPU probe depends on. */
++		printf("PANDORA NEZHA TOUCH: clocks read-only: vote %#x m_ahb %#x s_ahb %#x "
++		    "core %#x core2x %#x s0 %#x\n", nz_rd(nz.gcc, NZ_GCC_VOTE),
++		    nz_rd(nz.gcc, NZ_GCC_M_AHB), nz_rd(nz.gcc, NZ_GCC_S_AHB),
++		    nz_rd(nz.gcc, NZ_GCC_CORE), nz_rd(nz.gcc, NZ_GCC_CORE2X),
++		    nz_rd(nz.gcc, NZ_GCC_S0));
++		return 0;
++	}
 +	nz_wr(nz.gcc, NZ_GCC_VOTE, nz_rd(nz.gcc, NZ_GCC_VOTE) | NZ_GCC_VOTE_BITS);
 +	for (unsigned i = 0; i < 4; i++) {
 +		for (unsigned t = 0; t < 10000 && !nz_branch_on(branches[i]); t++) {
@@ -1540,6 +1550,12 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +
 +			(void)PE_parse_boot_argn("nezha_touch_nospi", &nospi, sizeof(nospi));
 +			nz.nospi = nospi ? 1 : 0;
++			{
++				uint32_t noclk = 0;
++
++				(void)PE_parse_boot_argn("nezha_touch_noclk", &noclk, sizeof(noclk));
++				nz.noclk = noclk ? 1 : 0;
++			}
 +		}
 +	}
 +	nz.poll_us = poll ? (poll < NZ_POLL_MIN_US ? NZ_POLL_MIN_US :
