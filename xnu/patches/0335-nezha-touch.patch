@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1327 @@
+@@ -0,0 +1,1345 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -207,6 +207,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	int       enabled;
 +	int       irq_mode;
 +	int       nohid;
++	int       noreset;
 +	uint32_t  poll_us;
 +	uint32_t  clk_div;
 +	uint32_t  proto;             /* 1 = TouchComm v1 (CRC-16), 2 = v2 (CRC-6) */
@@ -449,7 +450,9 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	uint32_t width = nz_fifo_width();
 +	uint32_t div = nz.clk_div;
 +
++	printf("PANDORA NEZHA TOUCH: spi init: first write\n");
 +	nz_wr(nz.se, GENI_FORCE_DEFAULT_REG, GENI_FORCE_DEFAULT);
++	printf("PANDORA NEZHA TOUCH: spi init: force default ok\n");
 +	nz_wr(nz.se, SE_GENI_CGC_CTRL, GENI_DEFAULT_CGC_EN);
 +	nz_wr(nz.se, GENI_OUTPUT_CTRL, GENI_DEFAULT_IO_OUTPUT_CTRL);
 +	nz_irq_clear();
@@ -1217,20 +1220,29 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +nz_bringup(void)
 +{
 +
-+	nz_gpio_dir_in(NZ_IRQ_GPIO);
++	printf("PANDORA NEZHA TOUCH: bring-up 1: clocks\n");
 +	if (nz_clocks()) {
 +		return EIO;
 +	}
-+	nz_reset();
++	printf("PANDORA NEZHA TOUCH: bring-up 2: gpio in\n");
++	nz_gpio_dir_in(NZ_IRQ_GPIO);
++	printf("PANDORA NEZHA TOUCH: bring-up 3: reset%s\n", nz.noreset ? " (skipped)" : "");
++	if (!nz.noreset) {
++		nz_reset();
++	}
++	printf("PANDORA NEZHA TOUCH: bring-up 4: spi init\n");
 +	if (nz_spi_init()) {
 +		return EIO;
 +	}
++	printf("PANDORA NEZHA TOUCH: bring-up 5: identify\n");
 +
 +	if (nz_tcm_detect()) {
 +		printf("PANDORA NEZHA TOUCH: no answer on SPI GENI, giving up\n");
 +		return EIO;
 +	}
++	printf("PANDORA NEZHA TOUCH: bring-up 6: config\n");
 +	nz_tcm_config();
++	printf("PANDORA NEZHA TOUCH: bring-up 7: report loop\n");
 +	return 0;
 +}
 +
@@ -1302,6 +1314,12 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	nz.enabled = 1;
 +	nz.irq_mode = irq ? 1 : 0;
 +	nz.nohid = nohid ? 1 : 0;
++	{
++		uint32_t noreset = 0;
++
++		(void)PE_parse_boot_argn("nezha_touch_noreset", &noreset, sizeof(noreset));
++		nz.noreset = noreset ? 1 : 0;
++	}
 +	nz.poll_us = poll ? (poll < NZ_POLL_MIN_US ? NZ_POLL_MIN_US :
 +	    (poll > NZ_POLL_MAX_US ? NZ_POLL_MAX_US : poll)) : 4000;
 +
