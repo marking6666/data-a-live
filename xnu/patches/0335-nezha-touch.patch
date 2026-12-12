@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1345 @@
+@@ -0,0 +1,1355 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -285,12 +285,6 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +		ctl |= 1u << 12;
 +	}
 +	nz_wr(nz.tlmm, TLMM_CFG(pin), ctl);
-+}
-+
-+static void
-+nz_gpio_dir_out(unsigned pin, int level)
-+{
-+	nz_gpio(pin, TLMM_FUNC_GPIO, 3 /* pull up */, 2, level ? 1 : 0);
 +}
 +
 +static void
@@ -1207,13 +1201,26 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +
 +/* ---- reset and bring-up ---- */
 +
-+static void
++/*
++ * The reset line is only driven if the TLMM already owns it as an output: reprogramming its
++ * CTL is what hung the machine (a CTL write on GPIO 66 killed the boot, while GPIO 158's CTL
++ * write was fine), so the pulse is a level change on IO and nothing else.
++ */
++static int
 +nz_reset(void)
 +{
-+	nz_gpio_dir_out(NZ_RST_GPIO, 0);      /* active low: assert */
++	uint32_t ctl = nz_rd(nz.tlmm, TLMM_CFG(NZ_RST_GPIO));
++
++	if (!(ctl & 0x200u)) {
++		printf("PANDORA NEZHA TOUCH: reset gpio %u is not an output (cfg %#x), pulse skipped\n",
++		    NZ_RST_GPIO, ctl);
++		return EAGAIN;
++	}
++	nz_wr(nz.tlmm, TLMM_IO(NZ_RST_GPIO), 0);   /* active low: assert */
 +	nz_sleep_us(10000);
-+	nz_gpio_dir_out(NZ_RST_GPIO, 1);      /* release, then let the controller boot */
++	nz_wr(nz.tlmm, TLMM_IO(NZ_RST_GPIO), 2);   /* release */
 +	nz_sleep_us(200000);
++	return 0;
 +}
 +
 +static int
@@ -1317,8 +1324,11 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	{
 +		uint32_t noreset = 0;
 +
-+		(void)PE_parse_boot_argn("nezha_touch_noreset", &noreset, sizeof(noreset));
-+		nz.noreset = noreset ? 1 : 0;
++		uint32_t dore = 0;
++
++		(void)PE_parse_boot_argn("nezha_touch_reset", &dore, sizeof(dore));
++		nz.noreset = dore ? 0 : 1;   /* the pulse hung the boot: opt-in, not opt-out */
++		(void)noreset;
 +	}
 +	nz.poll_us = poll ? (poll < NZ_POLL_MIN_US ? NZ_POLL_MIN_US :
 +	    (poll > NZ_POLL_MAX_US ? NZ_POLL_MAX_US : poll)) : 4000;
