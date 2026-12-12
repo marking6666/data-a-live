@@ -1,0 +1,51 @@
+PANDORA GPU: the pool size is a boot-arg (pandora_gpu_pool_mib).
+
+With pandora_gpu=15 the boot stops right after launchd_cache_loader: the 1 GiB the
+kernel reserves before launchd leaves too little for the dyld shared cache, and the
+same kernel with the GPU off reaches SpringBoard[26]. Lowering the request lets Metal
+and the boot coexist; 0 or absent keeps the old 1 GiB.
+
+---
+ bsd/dev/pandora_gpu.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+--- a/bsd/dev/pandora_gpu.c
++++ b/bsd/dev/pandora_gpu.c
+@@ -1913,8 +1913,9 @@
+ 
+ /* The buffer pool: physically contiguous, 1 GiB asked (myron: big, before anything else runs),
+  * halved down to 16 MiB as NativeAdreno's GpuContext does when the allocator refuses. */
+-#define GPU_POOL_WANT     (1024ull << 20)
++#define GPU_POOL_WANT     (1024ull << 20)   /* pandora_gpu_pool_mib lowers it */
+ #define GPU_POOL_MIN      (16ull << 20)
++static uint64_t gpu_pool_want = GPU_POOL_WANT;
+ static vm_offset_t gpu_pool_va;
+ static uint64_t gpu_pool_pa, gpu_pool_bytes;
+ static bool gpu_pool_carved;    /* RAM the loader kept from XNU (ADT pandora-gpu-pool), mapped write-combined */
+@@ -2012,7 +2013,7 @@
+ 		gpu_pool_ready(carve[1]);
+ 		return true;
+ 	}
+-	for (uint64_t want = GPU_POOL_WANT; want >= GPU_POOL_MIN; want /= 2) {
++	for (uint64_t want = gpu_pool_want; want >= GPU_POOL_MIN; want /= 2) {
+ 		uint64_t t0 = mach_absolute_time(), ns;
+ 		gpu_pool_va = gpu_contig(want, &gpu_pool_pa);
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+@@ -3937,6 +3938,17 @@
+ 	(void)arg;
+ 	(void)result;
+ 	(void)PE_parse_boot_argn("pandora_gpu", &level, sizeof(level));
++
++	{
++		uint32_t pool_mib = 0;
++
++		/* 1 GiB before launchd leaves too little for the dyld shared cache on this device:
++		 * the boot stops right after launchd_cache_loader. */
++		(void)PE_parse_boot_argn("pandora_gpu_pool_mib", &pool_mib, sizeof(pool_mib));
++		if (pool_mib) {
++			gpu_pool_want = (uint64_t)pool_mib << 20;
++		}
++	}
+ 	printf("PANDORA GPU: level %d (1 = read only, 2 = CX power and SMMU clock, "
+ 	    "3 = GPLL0 vote and GPU_INIT_REGS, 4 = GMU SMMU context, 5 = GMU cold start, 6 = HFI perf table, 7 = HFI start, 8 = GX on, 9 = GPU SMMU context, 10 = CP, 11 = zap, 12 = indirect buffer, 13 = pool and framed submit, 14 = user interface, 15 = rest of hw_init before it)\n", level);
+ 	gpu_cmddb();
