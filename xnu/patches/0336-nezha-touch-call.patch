@@ -1,20 +1,20 @@
 NEZHA TOUCH: initialise the SPI TCM driver from sweet_ufs_init (patch 0336).
 
 The driver is off unless nezha_touch=1, so the same PANDORA kernel still boots the
-17 Pro unchanged; on the 17 Ultra the boot-arg turns it on. The call sits next to
-the pandora touch call and declares it in the block, so the patch is one hunk.
+17 Pro unchanged. The call sits right after pandora_amp_init(), with the declaration
+inside the block so the patch is one hunk with real context.
 
-diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
-@@ -1510,6 +1510,11 @@ sweet_ufs_init(void)
- #if defined(PANDORA)
- 	/* Main screen touch, Synaptics TouchComm (bsd/dev/pandora_touch.c). */
+@@ -1570,6 +1570,11 @@
  	pandora_touch_init();
+ 	/* Speaker amplifiers, I2C probe only (bsd/dev/pandora_amp.c). */
+ 	pandora_amp_init();
 +	{
-+		/* 17 Ultra: Synaptics TCM over SPI GENI (bsd/dev/nezha_touch.c). */
++		/* 17 Ultra main screen: Synaptics TCM over SPI GENI (bsd/dev/nezha_touch.c). */
 +		extern void nezha_touch_init(void);
 +		nezha_touch_init();
 +	}
- 	/* Speaker amplifiers, I2C probe only (bsd/dev/pandora_amp.c). */
- 	pandora_amp_init();
+ 	/* Input self-test, boot-arg pandora_selftest (bsd/dev/pandora_selftest.c). */
+ 	pandora_selftest_init();
+ 	/* Audio DSP bring-up, boot-arg pandora_adsp (bsd/dev/pandora_adsp.c). */
