@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1562 @@
+@@ -0,0 +1,1567 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -233,7 +233,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	vm_offset_t smmu;             /* apps SMMU                 */
 +	vm_offset_t dma;              /* 4 KiB DMA page            */
 +	uint64_t  dma_pa;
-+	unsigned  wp[2], evrp, level, logs, gpi_calls;
++	unsigned  wp[2], evrp, level, logs, gpi_calls, delay_ms;
 +	int       dead;
 +	uint8_t   config[256];
 +	uint32_t  config_len;
@@ -1442,7 +1442,11 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	if (nz_spi_init_gpi()) {
 +		return EIO;
 +	}
-+	printf("PANDORA NEZHA TOUCH: bring-up 5: identify\n");
++	printf("PANDORA NEZHA TOUCH: bring-up 5: identify (delay %u ms)\n", nz.delay_ms);
++	if (nz.delay_ms) {
++		nz_sleep_us((uint64_t)nz.delay_ms * 1000u);
++		printf("PANDORA NEZHA TOUCH: bring-up 5: delay done, calling detect\n");
++	}
 +
 +	if (nz_tcm_detect()) {
 +		printf("PANDORA NEZHA TOUCH: no answer on SPI GENI, giving up\n");
@@ -1512,6 +1516,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	(void)PE_parse_boot_argn("nezha_touch_nohid", &nohid, sizeof(nohid));
 +	(void)PE_parse_boot_argn("nezha_touch_poll_us", &poll, sizeof(poll));
 +	(void)PE_parse_boot_argn("nezha_touch_div", &nz.clk_div, sizeof(nz.clk_div));
++	(void)PE_parse_boot_argn("nezha_touch_delay_ms", &nz.delay_ms, sizeof(nz.delay_ms));
 +	(void)PE_parse_boot_argn("nezha_thp_thr", &nz.thp_thr, sizeof(nz.thp_thr));
 +	(void)PE_parse_boot_argn("nezha_thp_swap", &nz.thp_swap, sizeof(nz.thp_swap));
 +	(void)PE_parse_boot_argn("nezha_thp_flip", &nz.thp_flip, sizeof(nz.thp_flip));
