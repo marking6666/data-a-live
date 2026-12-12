@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1389 @@
+@@ -0,0 +1,1546 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -63,6 +63,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +#include <vm/pmap.h>
 +#include <vm/vm_kern.h>
 +#include <machine/machine_routines.h>
++#include <arm/caches_internal.h>
 +
 +/* ---- physical addresses (nezha) ---- */
 +#define NZ_SE_PA        0x01a80000ull   /* qcom,spi-geni, reg 0x4000            */
@@ -226,6 +227,12 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	int       y[TCM_MAX_OBJECTS];
 +	int       down[TCM_MAX_OBJECTS];
 +	int       fingers;
++	vm_offset_t gpi;              /* GPI instance              */
++	vm_offset_t smmu;             /* apps SMMU                 */
++	vm_offset_t dma;              /* 4 KiB DMA page            */
++	uint64_t  dma_pa;
++	unsigned  wp[2], evrp, level, logs;
++	int       dead;
 +	uint8_t   config[256];
 +	uint32_t  config_len;
 +	uint32_t  thp_thr;
@@ -397,229 +404,393 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	}
 +}
 +
-+/* ---- SPI over the GENI SE: the sequence and the register map are taken from UniXNU's
-+ * QcomGeniSpi (GeniSpi.c/GeniSpi.h, itself the mainline spi-geni-qcom/geni-se order), not
-+ * guessed: FIFOs at 0x700/0x780, statuses at 0x800/0x804, CPOL at 0x230, the SER clock
-+ * divider in GENI_SER_M_CLK_CFG (0x48), and 8-bit words packed four to a FIFO word. ---- */
++/* ---- SPI over GPI DMA ------------------------------------------------------------
++ * This QUP's FIFO interface is disabled in firmware (GENI_IF_DISABLE_RO = 0x1, SE fw_rev
++ * 0x102 = SPI), so the only way to talk to the controller is GPI DMA — the same path
++ * pandora_touch.c uses on the 17 Pro for this very SE block. Everything here is that
++ * driver's sequence: SE into DMA mode, SMMU streams pointed at UFS's S2CR, GPII channel and
++ * event rings in one 4 KiB DMA page, then 16-byte TREs per transfer.
++ * ------------------------------------------------------------------------------- */
 +
-+static uint32_t
-+nz_fifo_depth(void)
-+{
-+	uint32_t hw = nz_rd(nz.se, SE_HW_PARAM_0);
-+	uint32_t depth = (hw & 0xff0000u) >> 16;
++#define NZ_GPII          1u
++#define NZ_GPI_PA        (0x01a00000u - 0x10000u + 0x20000u + 0x4000u * NZ_GPII)
++#define NZ_SMMU_PA       0x15000000u
++#define NZ_DMA_SIZE      0x4000u
++#define NZ_SPI_DIV       2u             /* 19.2 MHz XO / 2 = 9.6 MHz (IC allows 15) */
++#define NZ_XFER_MAX      4096u
 +
-+	return depth ? depth : 8;
-+}
++#define NZ_EV_OFF        0x0000u
++#define NZ_RING_OFF(k)   (0x1000u + 0x400u * (k))
++#define NZ_TXB_OFF       0x2000u
++#define NZ_RXB_OFF       0x3000u
++#define NZ_RING          64u
++#define NZ_EVRING        256u
++#define NZ_GPI_CH(k)     (0x0000u + 0x80u * (k))
++#define NZ_GPI_EV        0x1000u
++#define NZ_GPI_CHDB(k)   (0x2000u + 8u * (k))
++#define NZ_GPI_EVDB      0x2100u
++#define NZ_GPI_GPII      0x3000u
 +
-+static uint32_t
-+nz_fifo_width(void)
-+{
-+	uint32_t width = (nz_rd(nz.se, SE_HW_PARAM_0) >> 24) & 0x3fu;
-+
-+	return width ? width : 32;
-+}
++/* SE registers used only on the DMA path */
++#define NZ_SE_CGC_CTRL   0x0028u
++#define NZ_SE_DMA_MODE   0x0258u
++#define NZ_SE_IRQ_EN     0x0e1cu
++#define NZ_SE_GSI_EVENT_EN 0x0e18u
++#define NZ_SE_OUTPUT_CTRL 0x0024u
++#define NZ_SE_FORCE_DEFAULT 0x0020u
++#define NZ_SE_DMA_TX_CLR 0x0c44u
++#define NZ_SE_DMA_RX_CLR 0x0d44u
 +
 +static void
-+nz_irq_clear(void)
++nz_dma_sync(uint32_t off, uint32_t len)
 +{
-+	nz_wr(nz.se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
-+	nz_wr(nz.se, SE_GENI_S_IRQ_CLEAR, 0xffffffffu);
++	flush_dcache64((addr64_t)(nz.dma_pa + off), len, TRUE);
 +}
 +
-+/* 8-bit words, four per FIFO word, MSB first inside each byte (GeniSpi.c config_packing). */
-+static void
-+nz_config_packing(void)
++static uint32_t
++nz_gstate(uint32_t ctx)
 +{
-+	/* Four vectors of one byte each: start 7, dir msb, len 7. */
-+	uint32_t vec = (7u << GENI_PACK_START_SHIFT) | (1u << GENI_PACK_DIR_SHIFT) |
-+	    (7u << GENI_PACK_LEN_SHIFT);
-+	uint32_t cfg0 = vec | (vec << GENI_PACK_VECTOR_SHIFT);
-+	uint32_t cfg1 = vec | (vec << GENI_PACK_VECTOR_SHIFT);
-+
-+	cfg0 |= (1u << GENI_PACK_STOP);   /* the stop bit sits in the last vector of cfg1's low half */
-+	nz_wr(nz.se, SE_GENI_TX_PACKING_CFG0, cfg0 & ~(1u << GENI_PACK_STOP));
-+	nz_wr(nz.se, SE_GENI_TX_PACKING_CFG1, cfg1 | (1u << GENI_PACK_STOP));
-+	nz_wr(nz.se, SE_GENI_RX_PACKING_CFG0, cfg0 & ~(1u << GENI_PACK_STOP));
-+	nz_wr(nz.se, SE_GENI_RX_PACKING_CFG1, cfg1 | (1u << GENI_PACK_STOP));
++	return (nz_rd(nz.gpi, ctx) >> 20) & 0xf;
 +}
 +
 +static int
-+nz_spi_init(void)
++nz_gpi_cmd(uint32_t reg, uint32_t v, uint32_t ctx, uint32_t want)
 +{
-+	uint32_t depth = nz_fifo_depth();
-+	uint32_t width = nz_fifo_width();
-+	uint32_t div = nz.clk_div;
++	nz_wr(nz.gpi, NZ_GPI_GPII + reg, v);
++	for (unsigned i = 0; i < 50000; i++) {
++		uint32_t st = nz_gstate(ctx);
 +
-+	NZ_STEP("PANDORA NEZHA TOUCH: spi init: a force default\n");
-+	nz_wr(nz.se, GENI_FORCE_DEFAULT_REG, GENI_FORCE_DEFAULT);
-+	NZ_STEP("PANDORA NEZHA TOUCH: spi init: b cgc/output/irq\n");
-+	nz_wr(nz.se, SE_GENI_CGC_CTRL, GENI_DEFAULT_CGC_EN);
-+	nz_wr(nz.se, GENI_OUTPUT_CTRL, GENI_DEFAULT_IO_OUTPUT_CTRL);
-+	nz_irq_clear();
-+
-+	if (width != 32) {
-+		printf("PANDORA NEZHA TOUCH: FIFO width %u bits (want 32), FIFO mode still tried\n", width);
-+	}
-+	nz_config_packing();
-+	nz_wr(nz.se, SE_SPI_WORD_LEN, (8u - GENI_WORD_LEN_MIN) & 0x3ffu);
-+	nz_wr(nz.se, SE_GENI_DMA_MODE_EN, 0);                    /* FIFO mode */
-+	nz_wr(nz.se, SE_GENI_RX_WATERMARK_REG, depth - 3);
-+	nz_wr(nz.se, SE_GENI_RX_RFR_WATERMARK_REG, depth - 2);
-+	nz_wr(nz.se, SE_GENI_TX_WATERMARK_REG, depth - 1);
-+	nz_wr(nz.se, SE_SPI_CPHA, 0);
-+	nz_wr(nz.se, SE_SPI_CPOL, 0);
-+	nz_wr(nz.se, SE_SPI_TRANS_CFG, nz_rd(nz.se, SE_SPI_TRANS_CFG) & ~GENI_CS_TOGGLE);
-+	if (div) {
-+		nz_wr(nz.se, GENI_SER_M_CLK_CFG, ((div & GENI_CLK_DIV_MAX) << GENI_CLK_DIV_SHIFT) |
-+		    GENI_SER_CLK_EN);
-+	}
-+	nz_wr(nz.se, SE_GENI_M_IRQ_EN, GENI_M_CMD_DONE | GENI_M_RX_FIFO_WATERMARK |
-+	    GENI_M_RX_FIFO_LAST | GENI_M_ERRORS);
-+
-+	printf("PANDORA NEZHA TOUCH: SE status %#x fw_rev %#x if_disable %#x hw0 %#x "
-+	    "(depth %u, width %u) clk_cfg %#x div %u\n",
-+	    nz_rd(nz.se, SE_GENI_STATUS), nz_rd(nz.se, GENI_FW_REVISION_RO),
-+	    nz_rd(nz.se, GENI_IF_DISABLE_RO), nz_rd(nz.se, SE_HW_PARAM_0), depth, width,
-+	    nz_rd(nz.se, GENI_SER_M_CLK_CFG), div);
-+	return 0;
-+}
-+
-+/* Command done / error poll on the master IRQ status. */
-+static int
-+nz_wait_cmd(uint32_t timeout_us)
-+{
-+	uint32_t waited = 0;
-+
-+	for (;;) {
-+		uint32_t st = nz_rd(nz.se, SE_GENI_M_IRQ_STATUS);
-+
-+		if (st & GENI_M_ERRORS) {
-+			nz_wr(nz.se, SE_GENI_M_IRQ_CLEAR, st);
-+			printf("PANDORA NEZHA TOUCH: SE error irq %#x\n", st & GENI_M_ERRORS);
-+			return EIO;
-+		}
-+		if (st & GENI_M_CMD_DONE) {
-+			nz_wr(nz.se, SE_GENI_M_IRQ_CLEAR, st);
++		if (st == want) {
++			nz_wr(nz.gpi, NZ_GPI_GPII + 0xa0, nz_rd(nz.gpi, NZ_GPI_GPII + 0x90));
++			nz_wr(nz.gpi, NZ_GPI_GPII + 0xa4, nz_rd(nz.gpi, NZ_GPI_GPII + 0x94));
 +			return 0;
 +		}
-+		if (waited >= timeout_us) {
-+			printf("PANDORA NEZHA TOUCH: SE cmd timeout, status %#x irq %#x\n",
-+			    nz_rd(nz.se, SE_GENI_STATUS), st);
-+			return ETIMEDOUT;
-+		}
-+		nz_sleep_us(20);
-+		waited += 20;
-+	}
-+}
-+
-+static void
-+nz_fifo_push(const uint8_t *p, size_t n)
-+{
-+	for (size_t i = 0; i < n; ) {
-+		uint32_t word = 0;
-+		size_t take = (n - i) < 4 ? (n - i) : 4;
-+
-+		for (size_t j = 0; j < take; j++) {
-+			word |= (uint32_t)p[i + j] << (8 * j);
-+		}
-+		nz_wr(nz.se, SE_GENI_TX_FIFOn, word);
-+		i += take;
-+	}
-+}
-+
-+static void
-+nz_fifo_pop(uint8_t *p, size_t n)
-+{
-+	for (size_t i = 0; i < n; ) {
-+		uint32_t word = nz_rd(nz.se, SE_GENI_RX_FIFOn);
-+		size_t take = (n - i) < 4 ? (n - i) : 4;
-+
-+		for (size_t j = 0; j < take; j++) {
-+			p[i + j] = (uint8_t)(word >> (8 * j));
-+		}
-+		i += take;
-+	}
-+}
-+
-+/* Start one command; opcode is GENI_M_CMD_TX_ONLY or GENI_M_CMD_RX_ONLY, len in bytes. */
-+static int
-+nz_spi_cmd(uint32_t opcode, uint32_t len)
-+{
-+	for (int i = 0; i < 200; i++) {
-+		if (!(nz_rd(nz.se, SE_GENI_STATUS) & GENI_STATUS_M_ACTIVE)) {
++		if (st == 0xf) {
 +			break;
 +		}
-+		nz_sleep_us(20);
++		nz_sleep_us(1000);
 +	}
-+	nz_wr(nz.se, opcode == GENI_M_CMD_TX_ONLY ? SE_SPI_TX_TRANS_LEN : SE_SPI_RX_TRANS_LEN,
-+	    len & GENI_TRANS_LEN_MASK);
-+	nz_wr(nz.se, SE_GENI_M_CMD0, (opcode << GENI_M_OPCODE_SHIFT) | (len & GENI_M_PARAMS_MASK));
++	printf("PANDORA NEZHA TOUCH: GPI cmd %#x -> state %#x (want %u), err log %#x\n", v,
++	    nz_gstate(ctx), want, nz_rd(nz.gpi, NZ_GPI_GPII + 0x200));
++	return EIO;
++}
++
++/* Stream matches for the GPI and the QUP, pointing where UFS's 0x60 points. */
++static int
++nz_smmu_setup(void)
++{
++	static const uint16_t sid[] = {0x536, 0x523};
++	uint32_t nsmr = nz_rd(nz.smmu, 0x20) & 0xff, s2cr = 0;
++	int found = 0;
++
++	for (unsigned i = 0; i < nsmr; i++) {
++		uint32_t smr = nz_rd(nz.smmu, 0x800 + 4 * i);
++
++		if ((smr & 0x80000000u) && ((0x60u ^ smr) & ~(smr >> 16) & 0x7fff) == 0) {
++			s2cr = nz_rd(nz.smmu, 0xc00 + 4 * i);
++			found = 1;
++			break;
++		}
++	}
++	if (!found || ((s2cr >> 16) & 3) != 0) {
++		printf("PANDORA NEZHA TOUCH: no UFS stream match to copy (s2cr %#x)\n", s2cr);
++		return ENODEV;
++	}
++	for (unsigned j = 0; j < 2; j++) {
++		unsigned freei = ~0u, i;
++
++		for (i = 0; i < nsmr; i++) {
++			uint32_t smr = nz_rd(nz.smmu, 0x800 + 4 * i);
++
++			if (!(smr & 0x80000000u)) {
++				if (freei == ~0u) {
++					freei = i;
++				}
++				continue;
++			}
++			if (((sid[j] ^ smr) & ~(smr >> 16) & 0x7fff) == 0) {
++				break;
++			}
++		}
++		if (i < nsmr) {
++			continue;
++		}
++		if (freei == ~0u) {
++			return ENOSPC;
++		}
++		nz_wr(nz.smmu, 0xc00 + 4 * freei, s2cr);
++		nz_wr(nz.smmu, 0x800 + 4 * freei, 0x80000000u | sid[j]);
++		printf("PANDORA NEZHA TOUCH: SMR %u = sid %#x -> S2CR %#x (as UFS)\n", freei, sid[j],
++		    nz_rd(nz.smmu, 0xc00 + 4 * freei));
++	}
 +	return 0;
 +}
 +
 +static int
-+nz_spi_write(const uint8_t *tx, size_t len)
++nz_gpi_init(void)
 +{
-+	uint32_t done = 0;
++	uint32_t lo = (uint32_t)nz.dma_pa, hi = (uint32_t)(nz.dma_pa >> 32);
 +
-+	nz_irq_clear();
-+	nz_spi_cmd(GENI_M_CMD_TX_ONLY, (uint32_t)len);
-+	while (done < len) {
-+		uint32_t depth = nz_fifo_depth();
-+		uint32_t room = depth - 1;
-+		size_t take = (len - done) < room ? (len - done) : room;
-+
-+		nz_fifo_push(tx + done, take);
-+		done += (uint32_t)take;
-+		if (done < len) {
-+			nz_sleep_us(20);
++	for (unsigned k = 0; k < 2; k++) {
++		if (nz_gstate(NZ_GPI_CH(k)) == 2) {
++			(void)nz_gpi_cmd(0x08, (2u << 24) | k, NZ_GPI_CH(k), 3);
++		}
++		if (nz_gstate(NZ_GPI_CH(k))) {
++			(void)nz_gpi_cmd(0x08, (9u << 24) | k, NZ_GPI_CH(k), 1);
++			nz_wr(nz.gpi, NZ_GPI_GPII + 0x08, (10u << 24) | k);
++			nz_sleep_us(1000);
 +		}
 +	}
-+	return nz_wait_cmd(20000);
++	if (nz_gstate(NZ_GPI_EV)) {
++		(void)nz_gpi_cmd(0x10, 9u << 24, NZ_GPI_EV, 1);
++		nz_wr(nz.gpi, NZ_GPI_GPII + 0x10, 10u << 24);
++		nz_sleep_us(1000);
++	}
++	bzero((void *)(uintptr_t)nz.dma, NZ_DMA_SIZE);
++	nz_dma_sync(0, NZ_DMA_SIZE);
++	nz_wr(nz.gpi, NZ_GPI_GPII + 0x88, 0x4f);
++	nz_wr(nz.gpi, NZ_GPI_GPII + 0xb8, 1);
++	nz_wr(nz.gpi, NZ_GPI_GPII + 0x98, 3);
++	nz_wr(nz.gpi, NZ_GPI_GPII + 0x9c, 1);
++	nz_wr(nz.gpi, NZ_GPI_GPII + 0x108, 1);
++	nz_wr(nz.gpi, NZ_GPI_GPII + 0x120, 0xf);
++	nz_wr(nz.gpi, NZ_GPI_GPII + 0x188, 0);
++	nz_wr(nz.gpi, NZ_GPI_GPII + 0x18c, 0);
++	nz_wr(nz.gpi, NZ_GPI_GPII + 0x400, 0);
++	nz_wr(nz.gpi, NZ_GPI_GPII + 0x404, 0);
++	nz_wr(nz.gpi, NZ_GPI_GPII + 0x180, 1);
++	nz_wr(nz.gpi, NZ_GPI_GPII + 0x200, 0);
++	if (nz_gpi_cmd(0x10, 0, NZ_GPI_EV, 1)) {
++		return EIO;
++	}
++	nz_wr(nz.gpi, NZ_GPI_EV + 0x00, 0x10010002u);
++	nz_wr(nz.gpi, NZ_GPI_EV + 0x04, NZ_EVRING * 16);
++	nz_wr(nz.gpi, NZ_GPI_EV + 0x08, lo + NZ_EV_OFF);
++	nz_wr(nz.gpi, NZ_GPI_EV + 0x0c, hi);
++	nz_wr(nz.gpi, NZ_GPI_EVDB + 4, hi);
++	for (uint32_t o = 0x20; o <= 0x34; o += 4) {
++		nz_wr(nz.gpi, NZ_GPI_EV + o, 0);
++	}
++	nz.evrp = 0;
++	nz_wr(nz.gpi, NZ_GPI_EVDB, lo + NZ_EV_OFF + NZ_EVRING * 16 - 16);
++	for (unsigned k = 0; k < 2; k++) {
++		if (nz_gpi_cmd(0x08, k, NZ_GPI_CH(k), 1)) {
++			return EIO;
++		}
++		nz_wr(nz.gpi, NZ_GPI_CH(k) + 0x00, k ? 0x10000002u : 0x1000000au);
++		nz_wr(nz.gpi, NZ_GPI_CH(k) + 0x04, NZ_RING * 16);
++		nz_wr(nz.gpi, NZ_GPI_CH(k) + 0x08, lo + NZ_RING_OFF(k));
++		nz_wr(nz.gpi, NZ_GPI_CH(k) + 0x0c, hi);
++		nz_wr(nz.gpi, NZ_GPI_CHDB(k) + 4, hi);
++		/* SCRATCH_0: pair channel, protocol 1 (SPI), SE 0. */
++		nz_wr(nz.gpi, NZ_GPI_CH(k) + 0x60, k ? 0x00000010u : 0x00010010u);
++		nz_wr(nz.gpi, NZ_GPI_CH(k) + 0x64, 0);
++		nz_wr(nz.gpi, NZ_GPI_CH(k) + 0x68, 0);
++		nz_wr(nz.gpi, NZ_GPI_CH(k) + 0x6c, 0);
++		nz_wr(nz.gpi, NZ_GPI_CH(k) + 0x5c, 1);
++		nz.wp[k] = 0;
++	}
++	for (unsigned k = 0; k < 2; k++) {
++		if (nz_gpi_cmd(0x08, (1u << 24) | k, NZ_GPI_CH(k), 2)) {
++			return EIO;
++		}
++	}
++	return 0;
++}
++
++/* SE into GPI DMA mode (pt_se_init's tail). */
++static int
++nz_se_dma_mode(void)
++{
++	uint32_t fw = nz_rd(nz.se, GENI_FW_REVISION_RO);
++
++	if (((fw >> 8) & 0xff) != 1) {
++		printf("PANDORA NEZHA TOUCH: SE firmware %#x is not SPI\n", fw);
++		return ENODEV;
++	}
++	nz_wr(nz.se, NZ_SE_DMA_TX_CLR, 0xffffffffu);
++	nz_wr(nz.se, NZ_SE_DMA_RX_CLR, 0xffffffffu);
++	nz_wr(nz.se, NZ_SE_CGC_CTRL, nz_rd(nz.se, NZ_SE_CGC_CTRL) | 0x7fu);
++	nz_wr(nz.se, 0xe30u, nz_rd(nz.se, 0xe30u) | 0xfu);
++	nz_wr(nz.se, NZ_SE_OUTPUT_CTRL, 0x7fu);
++	nz_wr(nz.se, NZ_SE_FORCE_DEFAULT, 1);
++	nz_wr(nz.se, NZ_SE_IRQ_EN, 0);
++	nz_wr(nz.se, SE_GENI_M_IRQ_EN, nz_rd(nz.se, SE_GENI_M_IRQ_EN) &
++	    ~((1u << 0) | (1u << 26) | (1u << 27) | (1u << 30)));
++	nz_wr(nz.se, SE_GENI_S_IRQ_EN, nz_rd(nz.se, SE_GENI_S_IRQ_EN) & ~1u);
++	nz_wr(nz.se, NZ_SE_DMA_MODE, 1);
++	nz_wr(nz.se, NZ_SE_GSI_EVENT_EN, nz_rd(nz.se, NZ_SE_GSI_EVENT_EN) | 0xfu);
++	printf("PANDORA NEZHA TOUCH: SE in GPI DMA mode (fw %#x, dma_mode %#x, gsi %#x)\n", fw,
++	    nz_rd(nz.se, NZ_SE_DMA_MODE), nz_rd(nz.se, NZ_SE_GSI_EVENT_EN));
++	return 0;
++}
++
++static void
++nz_tre(unsigned k, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3)
++{
++	uint32_t off = NZ_RING_OFF(k) + 16 * nz.wp[k];
++	volatile uint32_t *t = (volatile uint32_t *)(uintptr_t)(nz.dma + off);
++
++	t[0] = d0;
++	t[1] = d1;
++	t[2] = d2;
++	t[3] = d3;
++	nz_dma_sync(off, 16);
++	nz.wp[k] = (nz.wp[k] + 1) % NZ_RING;
++}
++
++static void
++nz_ring_db(unsigned k)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++	nz_wr(nz.gpi, NZ_GPI_CHDB(k), (uint32_t)nz.dma_pa + NZ_RING_OFF(k) + 16 * nz.wp[k]);
 +}
 +
 +static int
-+nz_spi_read(uint8_t *rx, size_t len)
++nz_gpi_wait(unsigned want)
 +{
-+	uint32_t done = 0;
-+	int error = nz_spi_cmd(GENI_M_CMD_RX_ONLY, (uint32_t)len);
++	unsigned seen = 0;
 +
++	for (unsigned us = 0; us < 50000; us++) {
++		uint32_t hw = nz_rd(nz.gpi, NZ_GPI_EV + 0x10);
++		int bad = 0;
++
++		while (hw != (uint32_t)nz.dma_pa + NZ_EV_OFF + 16 * nz.evrp) {
++			uint32_t off = NZ_EV_OFF + 16 * nz.evrp;
++			volatile uint32_t *e;
++			uint32_t d2, d3;
++			unsigned code, type, ch;
++
++			nz_dma_sync(off, 16);
++			e = (volatile uint32_t *)(uintptr_t)(nz.dma + off);
++			d2 = e[2];
++			d3 = e[3];
++			nz.evrp = (nz.evrp + 1) % NZ_EVRING;
++			code = d2 >> 24;
++			type = (d3 >> 16) & 0xff;
++			ch = d3 >> 24;
++			if (code == 16 || type == 0xff || ch >= 2) {
++				bad = 1;
++				printf("PANDORA NEZHA TOUCH: GPI event %#x %#x\n", d2, d3);
++			} else if (type == 0x22 && code == 2) {
++				seen |= 1u << ch;
++			}
++		}
++		nz_wr(nz.gpi, NZ_GPI_EVDB, (uint32_t)nz.dma_pa + NZ_EV_OFF +
++		    16 * ((nz.evrp + NZ_EVRING - 1) % NZ_EVRING));
++		nz_wr(nz.gpi, NZ_GPI_GPII + 0xc0, 1);
++		if (bad) {
++			return EIO;
++		}
++		if ((seen & want) == want) {
++			return 0;
++		}
++		nz_sleep_us(1000);
++	}
++	return ETIMEDOUT;
++}
++
++/* One full-duplex transfer with chip select held for its length. */
++static int
++nz_spi_gpi(const uint8_t *tx, uint8_t *rx, unsigned n)
++{
++	uint8_t *txb = (uint8_t *)(uintptr_t)(nz.dma + NZ_TXB_OFF);
++	uint8_t *rxb = (uint8_t *)(uintptr_t)(nz.dma + NZ_RXB_OFF);
++	uint32_t hi = (uint32_t)(nz.dma_pa >> 32);
++	int error;
++
++	if (nz.dead || n == 0 || n > NZ_XFER_MAX) {
++		return EIO;
++	}
++	if (tx) {
++		memcpy(txb, tx, n);
++	} else {
++		memset(txb, 0xff, n);
++	}
++	nz_dma_sync(NZ_TXB_OFF, n);
++	nz_dma_sync(NZ_RXB_OFF, n);
++	nz_tre(1, (uint32_t)nz.dma_pa + NZ_RXB_OFF, hi, n, 0x00100200u);
++	nz_tre(0, 0x03000004u, 0, (nz.level << 16) | NZ_SPI_DIV, 0x00220001u);
++	nz_tre(0, 3u, 0, n, 0x00200801u);
++	nz_tre(0, (uint32_t)nz.dma_pa + NZ_TXB_OFF, hi, n, 0x00100200u);
++	nz_ring_db(1);
++	nz_ring_db(0);
++	error = nz_gpi_wait(3u);
 +	if (error) {
++		if (nz.logs++ < 10) {
++			printf("PANDORA NEZHA TOUCH: SPI over GPI failed %d (n %u), ch0 %#x ch1 %#x "
++			    "err log %#x\n", error, n, nz_rd(nz.gpi, NZ_GPI_CH(0)),
++			    nz_rd(nz.gpi, NZ_GPI_CH(1)), nz_rd(nz.gpi, NZ_GPI_GPII + 0x200));
++		}
++		if (nz_gpi_init()) {
++			nz.dead = 1;
++		}
 +		return error;
 +	}
-+	while (done < len) {
-+		uint32_t st = nz_rd(nz.se, SE_GENI_RX_FIFO_STATUS);
-+		size_t words = (size_t)(st & GENI_RX_WC_MASK);
-+		size_t bytes = words * 4;
-+		size_t take;
-+
-+		if (st & GENI_RX_LAST) {
-+			unsigned valid = (st >> GENI_RX_LAST_VALID_SHIFT) & GENI_RX_LAST_VALID_MASK;
-+
-+			if (valid && valid < 4 && bytes >= 4) {
-+				bytes -= 4 - valid;
-+			}
-+		}
-+		if (bytes == 0) {
-+			if (done >= len) {
-+				break;
-+			}
-+			nz_sleep_us(20);
-+			continue;
-+		}
-+		take = (len - done) < bytes ? (len - done) : bytes;
-+		nz_fifo_pop(rx + done, take);
-+		if (bytes > take) {
-+			/* Drain what we asked for beyond the caller's buffer. */
-+			uint8_t sink[4];
-+
-+			for (size_t left = bytes - take; left > 0; left -= 4) {
-+				nz_fifo_pop(sink, left < 4 ? left : 4);
-+			}
-+		}
-+		done += (uint32_t)take;
++	nz_dma_sync(NZ_RXB_OFF, n);
++	if (rx) {
++		memcpy(rx, rxb, n);
 +	}
-+	return nz_wait_cmd(20000);
++	return 0;
++}
++
++static int
++nz_spi_init_gpi(void)
++{
++	uint32_t hw = nz_rd(nz.se, SE_HW_PARAM_0);
++
++	nz.level = (nz_rd(nz.gcc, NZ_GCC_S0_RCG + 0x14) & 1u) ? 0 : 0;
++	NZ_STEP("PANDORA NEZHA TOUCH: gpi a: se dma mode\n");
++	if (nz_se_dma_mode()) {
++		return EIO;
++	}
++	NZ_STEP("PANDORA NEZHA TOUCH: gpi b: smmu + gpi map\n");
++	nz.smmu = ml_io_map(NZ_SMMU_PA, 0x1000);
++	nz.gpi = ml_io_map(NZ_GPI_PA, 0x4000);
++	if (!nz.smmu || !nz.gpi) {
++		printf("PANDORA NEZHA TOUCH: SMMU/GPI map failed\n");
++		return ENOMEM;
++	}
++	if (nz_smmu_setup()) {
++		return EIO;
++	}
++	NZ_STEP("PANDORA NEZHA TOUCH: gpi c: dma page\n");
++	if (kmem_alloc_contig(kernel_map, &nz.dma, NZ_DMA_SIZE, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("PANDORA NEZHA TOUCH: no DMA memory\n");
++		return ENOMEM;
++	}
++	{
++		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)nz.dma);
++
++		if (!pn) {
++			return ENOMEM;
++		}
++		nz.dma_pa = ptoa_64(pn);
++	}
++	printf("PANDORA NEZHA TOUCH: GPII %u, DMA page %#llx, hw0 %#x\n", NZ_GPII,
++	    nz.dma_pa, hw);
++	NZ_STEP("PANDORA NEZHA TOUCH: gpi d: init channels\n");
++	if (nz_gpi_init()) {
++		return EIO;
++	}
++	NZ_STEP("PANDORA NEZHA TOUCH: gpi e: ready\n");
++	return 0;
++}
++
++/* The TCM layer's transport: equal lengths in and out, or a write-only transfer. */
++static int
++nz_spi_txrx(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len)
++{
++	if (rx && rx_len && tx_len != rx_len) {
++		int error = nz_spi_gpi(tx, NULL, (unsigned)tx_len);
++
++		if (error) {
++			return error;
++		}
++		return nz_spi_gpi(NULL, rx, (unsigned)rx_len);
++	}
++	return nz_spi_gpi(tx, rx, (unsigned)(tx_len ? tx_len : rx_len));
 +}
 +
 +/* CRC-16/CCITT, MSB first, init 0xffff (same as tc_crc16 in pandora_touch.c). */
@@ -637,20 +808,6 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	return crc;
 +}
 +
-+/* One transaction the way TCM needs it: clock the write out, then clock the answer in. */
-+static int
-+nz_spi_txrx(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len)
-+{
-+	int error = nz_spi_write(tx, tx_len);
-+
-+	if (error) {
-+		return error;
-+	}
-+	if (!rx || !rx_len) {
-+		return 0;
-+	}
-+	return nz_spi_read(rx, rx_len);
-+}
 +
 +/* ---- TCM (TouchComm) over our SPI transport.
 + * The framing is the one pandora_touch.c speaks to the 17 Pro's S3910 (same TouchComm), read
@@ -886,7 +1043,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +		int error;
 +
 +		nz_tc.crc = crc;
-+		nz_irq_clear();
++	
 +		error = nz_tcm_command(NZ_CMD_IDENTIFY, NULL, 0, &code);
 +		if (!error && nz_tc.msg_len >= 26) {
 +			printf("PANDORA NEZHA TOUCH: TouchComm v1, CRC %s\n", crc ? "on" : "off");
@@ -1266,7 +1423,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +		NZ_STEP("PANDORA NEZHA TOUCH: spi init skipped\n");
 +		return EIO;
 +	}
-+	if (nz_spi_init()) {
++	if (nz_spi_init_gpi()) {
 +		return EIO;
 +	}
 +	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 5: identify\n");
