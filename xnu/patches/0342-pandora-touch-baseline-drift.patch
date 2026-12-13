@@ -1,0 +1,30 @@
+TOUCH: let the THP baseline follow the panel's drift (patch 0342).
+
+The idle THP frame moves by hundreds of counts over minutes, so the fixed baseline from
+0340 goes stale and the phantom-finger flood comes back (12k HID events in one boot even
+with pandora_thp_thr=6000). Quiet cells now follow the frame with a slow average
+(step 1/16 of the difference); cells that already look like a peak keep their baseline,
+so a held finger is not absorbed into it. Applies on top of 0340 and 0341.
+
+--- a/bsd/dev/pandora_touch.c
++++ b/bsd/dev/pandora_touch.c
+@@ -1550,6 +1550,19 @@
+ 			found++;
+ 		}
+ 	}
++	/* The idle frame drifts by hundreds of counts over minutes, so a fixed baseline goes
++	 * stale and the peaks come back. Track it with a slow average on the quiet cells only
++	 * (a cell that already looks like a peak keeps its baseline, so a held finger is not
++	 * absorbed). */
++	if (!pt.thp_abs && pt.thp_base_ready) {
++		for (unsigned i = 0; i < cells; i++) {
++			int dv = THP(i / cols, i % cols) - (int)pt.thp_base[i];
++
++			if (dv > -thr && dv < thr) {
++				pt.thp_base[i] = (int16_t)(pt.thp_base[i] + dv / 16);
++			}
++		}
++	}
+ #undef THP
+ #undef THPD
+ 	if (pt.thp_logs < 40 && (found || pt.active)) {
