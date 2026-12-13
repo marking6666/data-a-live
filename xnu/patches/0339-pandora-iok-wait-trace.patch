@@ -1,0 +1,38 @@
+PANDORA: print IOService::waitForService callers and the class they wait for.
+
+0049 traces matching/open/open-path, and backboardd made 13 such calls with no display
+class among them: either it never asks, or it is blocked in a wait. This prints every
+wait with the caller process name and the IOProviderClass it waits for.
+
+---
+ iokit/Kernel/IOService.cpp | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -6561,6 +6561,25 @@
+ 	IOService * result;
+ 	uint64_t    timeoutNS;
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		/* PANDORA: who waits for what, once per call: a daemon blocked in waitForService
++		 * looks exactly like a daemon that never asked (0049 covers matching and open only). */
++		char pname[40] = "?";
++		const char *cls = "?";
++
++		proc_selfname(pname, (int)sizeof(pname));
++		OSObject *o = matching ? matching->getObject(kIOProviderClassKey) : NULL;
++		OSString *s = OSDynamicCast(OSString, o);
++
++		if (s && s->getCStringNoCopy()) {
++			cls = s->getCStringNoCopy();
++		}
++		printf("PANDORA IOKWAIT %s: %s%s\n", pname, cls,
++		    timeout == NULL ? " (forever)" : "");
++	}
++#endif
++
+ 	if (timeout) {
+ 		timeoutNS = timeout->tv_sec;
+ 		timeoutNS *= kSecondScale;
