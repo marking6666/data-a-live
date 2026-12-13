@@ -1449,7 +1449,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +{
 +
 +	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 1: clocks\n");
-+	if (nz_clocks()) {
++	if (nz.gcc_want && nz_clocks()) {
 +		return EIO;
 +	}
 +	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 2: gpio in\n");
