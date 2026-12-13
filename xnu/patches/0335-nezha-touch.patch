@@ -298,14 +298,14 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	uint32_t ctl;
 +
 +	if (out >= 0) {
-+		nz_wr(TLMM_WIN(pin), TLMM_IO(pin), out ? 2u : 0u);
++		nz_wr(TLMM_WIN(pin), 0x4u, out ? 2u : 0u);
 +	}
-+	ctl = nz_rd(TLMM_WIN(pin), TLMM_CFG(pin)) & ~0x3ffu;
++	ctl = nz_rd(TLMM_WIN(pin), 0x0u) & ~0x3ffu;
 +	ctl |= pull | (func << 2) | (((ma / 2) - 1) << 6) | (out >= 0 ? 0x200u : 0u);
 +	if (ctl & (1u << 11)) {
 +		ctl |= 1u << 12;
 +	}
-+	nz_wr(TLMM_WIN(pin), TLMM_CFG(pin), ctl);
++	nz_wr(TLMM_WIN(pin), 0x0u, ctl);
 +}
 +
 +static void
@@ -317,7 +317,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +static int
 +nz_gpio_get(unsigned pin)
 +{
-+	return (int)(nz_rd(TLMM_WIN(pin), TLMM_IO(pin)) & 1u);
++	return (int)(nz_rd(TLMM_WIN(pin), 0x4u) & 1u);
 +}
 +
 +/* ---- power and clocks for the SE before the first register read ----------------
@@ -1428,16 +1428,16 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +static int
 +nz_reset(void)
 +{
-+	uint32_t ctl = nz_rd(TLMM_WIN(NZ_RST_GPIO), TLMM_CFG(NZ_RST_GPIO));
++	uint32_t ctl = nz_rd(TLMM_WIN(NZ_RST_GPIO), 0x0u);
 +
 +	if (!(ctl & 0x200u)) {
 +		printf("PANDORA NEZHA TOUCH: reset gpio %u is not an output (cfg %#x), pulse skipped\n",
 +		    NZ_RST_GPIO, ctl);
 +		return EAGAIN;
 +	}
-+	nz_wr(TLMM_WIN(NZ_RST_GPIO), TLMM_IO(NZ_RST_GPIO), 0);   /* active low: assert */
++	nz_wr(TLMM_WIN(NZ_RST_GPIO), 0x4u, 0);   /* active low: assert */
 +	nz_sleep_us(10000);
-+	nz_wr(TLMM_WIN(NZ_RST_GPIO), TLMM_IO(NZ_RST_GPIO), 2);   /* release */
++	nz_wr(TLMM_WIN(NZ_RST_GPIO), 0x4u, 2);   /* release */
 +	nz_sleep_us(200000);
 +	return 0;
 +}
@@ -1456,18 +1456,18 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	if (!nz.noreset) {
 +		NZ_STEP("PANDORA NEZHA TOUCH: reset a: read cfg\n");
 +		{
-+			uint32_t cfg = nz_rd(TLMM_WIN(NZ_RST_GPIO), TLMM_CFG(NZ_RST_GPIO));
++			uint32_t cfg = nz_rd(TLMM_WIN(NZ_RST_GPIO), 0x0u);
 +
 +			NZ_STEP("PANDORA NEZHA TOUCH: reset b: cfg %#x\n", cfg);
 +			if (!(cfg & 0x200u)) {
 +				NZ_STEP("PANDORA NEZHA TOUCH: reset c: not an output, skipped\n");
 +			} else {
 +				NZ_STEP("PANDORA NEZHA TOUCH: reset d: drive low\n");
-+				nz_wr(TLMM_WIN(NZ_RST_GPIO), TLMM_IO(NZ_RST_GPIO), 0);
++				nz_wr(TLMM_WIN(NZ_RST_GPIO), 0x4u, 0);
 +				NZ_STEP("PANDORA NEZHA TOUCH: reset e: sleep\n");
 +				nz_sleep_us(10000);
 +				NZ_STEP("PANDORA NEZHA TOUCH: reset f: drive high\n");
-+				nz_wr(TLMM_WIN(NZ_RST_GPIO), TLMM_IO(NZ_RST_GPIO), 2);
++				nz_wr(TLMM_WIN(NZ_RST_GPIO), 0x4u, 2);
 +				nz_sleep_us(200000);
 +				NZ_STEP("PANDORA NEZHA TOUCH: reset g: done\n");
 +			}
@@ -1629,10 +1629,10 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +		nz_dump("se", nz.se, 0x800, 0x820);      /* FIFO statuses + watermarks        */
 +		nz_dump("se", nz.se, 0xe20, 0xe30);      /* HW_PARAM_0: depth and width       */
 +		printf("PANDORA NEZHA TOUCH: tlmm gpio %u cfg %#x io %#x level %d; gpio %u cfg %#x io %#x\n",
-+		    NZ_IRQ_GPIO, nz_rd(nz.tlmm, TLMM_CFG(NZ_IRQ_GPIO)),
-+		    nz_rd(nz.tlmm, TLMM_IO(NZ_IRQ_GPIO)), nz_gpio_get(NZ_IRQ_GPIO),
-+		    NZ_RST_GPIO, nz_rd(TLMM_WIN(NZ_RST_GPIO), TLMM_CFG(NZ_RST_GPIO)),
-+		    nz_rd(nz.tlmm, TLMM_IO(NZ_RST_GPIO)));
++		    NZ_IRQ_GPIO, nz_rd(TLMM_WIN(NZ_IRQ_GPIO), 0x0u),
++		    nz_rd(TLMM_WIN(NZ_IRQ_GPIO), 0x4u), nz_gpio_get(NZ_IRQ_GPIO),
++		    NZ_RST_GPIO, nz_rd(TLMM_WIN(NZ_RST_GPIO), 0x0u),
++		    nz_rd(TLMM_WIN(NZ_RST_GPIO), 0x4u));
 +	}
 +
 +	if (kernel_thread_start_priority(nz_thread, NULL, 80 /* PRIORITY */, &thread) ==
