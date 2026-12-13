@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1645 @@
+@@ -0,0 +1,1648 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -421,6 +421,9 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +static uint32_t
 +nz_gcc_rd(uint32_t off)
 +{
++	if (!nz.gcc) {
++		return 0u;
++	}
 +	if (off >= 0x50000u) {
 +		return nz_rd(nz.gcc, off - 0x50000u);
 +	}
@@ -792,7 +795,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +{
 +	uint32_t hw = nz_rd(nz.se, SE_HW_PARAM_0);
 +
-+	nz.level = (nz_gcc_rd(NZ_GCC_S0_RCG + 0x14) & 1u) ? 0 : 0;
++	nz.level = 0;   /* (was a no-op read of the SE0 DFSR; GCC is optional now) */
 +	NZ_STEP("PANDORA NEZHA TOUCH: gpi a: se dma mode\n");
 +	if (nz_se_dma_mode()) {
 +		return EIO;
