@@ -2,22 +2,34 @@ PANDORA: print IOService::waitForService callers and the class they wait for.
 
 0049 traces matching/open/open-path, and backboardd made 13 such calls with no display
 class among them: either it never asks, or it is blocked in a wait. This prints every
-wait with the caller process name and the IOProviderClass it waits for.
+wait with the caller process name and the IOProviderClass it waits for. proc_selfname is
+declared here because IOService.cpp does not include bsd/sys/proc.h.
 
 ---
- iokit/Kernel/IOService.cpp | 23 +++++++++++++++++++++++
- 1 file changed, 23 insertions(+)
+ iokit/Kernel/IOService.cpp | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
 
 --- a/iokit/Kernel/IOService.cpp
 +++ b/iokit/Kernel/IOService.cpp
-@@ -6561,6 +6561,25 @@
+@@ -6554,6 +6554,10 @@
+ 	return IOService::waitForMatchingServiceWithToken(matching, timeout, NULL);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern "C" void proc_selfname(char *buf, int size);   /* bsd/sys/proc.h, not included here */
++#endif
++
+ IOService *
+ IOService::waitForService( OSDictionary * matching,
+     mach_timespec_t * timeout )
+@@ -6561,6 +6565,24 @@
  	IOService * result;
  	uint64_t    timeoutNS;
  
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +	{
-+		/* PANDORA: who waits for what, once per call: a daemon blocked in waitForService
-+		 * looks exactly like a daemon that never asked (0049 covers matching and open only). */
++		/* PANDORA: who waits for what, once per call. 0049 covers matching and open only, so
++		 * a daemon blocked in waitForService looks exactly like one that never asked. */
 +		char pname[40] = "?";
 +		const char *cls = "?";
 +
@@ -28,8 +40,7 @@ wait with the caller process name and the IOProviderClass it waits for.
 +		if (s && s->getCStringNoCopy()) {
 +			cls = s->getCStringNoCopy();
 +		}
-+		printf("PANDORA IOKWAIT %s: %s%s\n", pname, cls,
-+		    timeout == NULL ? " (forever)" : "");
++		printf("PANDORA IOKWAIT %s: %s%s\n", pname, cls, timeout == NULL ? " (forever)" : "");
 +	}
 +#endif
 +
