@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1664 @@
+@@ -0,0 +1,1684 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -680,8 +680,22 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +static void
 +nz_ring_db(unsigned k)
 +{
++	uint32_t db = (uint32_t)nz.dma_pa + NZ_RING_OFF(k) + 16 * nz.wp[k];
++	int loud = nz.gpi_calls < 2;
++
 +	__asm__ volatile("dsb sy" ::: "memory");
-+	nz_wr(nz.gpi, NZ_GPI_CHDB(k), (uint32_t)nz.dma_pa + NZ_RING_OFF(k) + 16 * nz.wp[k]);
++	if (loud) {
++		/* The first submission is where the machine went quiet on 2026-12-13: ring the
++		 * doorbell loudly, so the last surviving line names the register that stalled. */
++		printf("PANDORA NEZHA TOUCH: doorbell ch %u = %#x (state %#x, ev %#x, err %#x)\n",
++		    k, db, nz_rd(nz.gpi, NZ_GPI_CH(k)), nz_rd(nz.gpi, NZ_GPI_EV + 0x10),
++		    nz_rd(nz.gpi, NZ_GPI_GPII + 0x200));
++	}
++	nz_wr(nz.gpi, NZ_GPI_CHDB(k), db);
++	if (loud) {
++		printf("PANDORA NEZHA TOUCH: doorbell ch %u written, state %#x\n", k,
++		    nz_rd(nz.gpi, NZ_GPI_CH(k)));
++	}
 +}
 +
 +static int
@@ -693,6 +707,12 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +		uint32_t hw = nz_rd(nz.gpi, NZ_GPI_EV + 0x10);
 +		int bad = 0;
 +
++		if (nz.gpi_calls < 2 && us < 4000 && (us % 200) == 0) {
++			printf("PANDORA NEZHA TOUCH: wait %u ms: ev head %#x want %#x seen %#x "
++			    "ch0 %#x ch1 %#x\n", us, hw,
++			    (uint32_t)(nz.dma_pa + NZ_EV_OFF + 16 * nz.evrp), seen,
++			    nz_rd(nz.gpi, NZ_GPI_CH(0)), nz_rd(nz.gpi, NZ_GPI_CH(1)));
++		}
 +		while (hw != (uint32_t)nz.dma_pa + NZ_EV_OFF + 16 * nz.evrp) {
 +			uint32_t off = NZ_EV_OFF + 16 * nz.evrp;
 +			volatile uint32_t *e;
