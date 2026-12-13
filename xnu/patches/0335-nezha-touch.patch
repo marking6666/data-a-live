@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1655 @@
+@@ -0,0 +1,1664 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -1433,6 +1433,9 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +static int
 +nz_reset(void)
 +{
++	if (!nz.tlmm_rst) {
++		return EAGAIN;
++	}
 +	uint32_t ctl = nz_rd(TLMM_WIN(NZ_RST_GPIO), 0x0u);
 +
 +	if (!(ctl & 0x200u)) {
@@ -1460,7 +1463,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +		nz_gpio_dir_in(NZ_IRQ_GPIO);
 +	}
 +	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 3: reset, noreset %d\n", nz.noreset);
-+	if (!nz.noreset) {
++	if (!nz.noreset && nz.tlmm_rst) {
 +		NZ_STEP("PANDORA NEZHA TOUCH: reset a: read cfg\n");
 +		{
 +			uint32_t cfg = nz_rd(TLMM_WIN(NZ_RST_GPIO), 0x0u);
@@ -1657,11 +1660,17 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +		nz_dump("se", nz.se, 0x780, 0x790);      /* RX FIFO                           */
 +		nz_dump("se", nz.se, 0x800, 0x820);      /* FIFO statuses + watermarks        */
 +		nz_dump("se", nz.se, 0xe20, 0xe30);      /* HW_PARAM_0: depth and width       */
-+		printf("PANDORA NEZHA TOUCH: tlmm gpio %u cfg %#x io %#x level %d; gpio %u cfg %#x io %#x\n",
-+		    NZ_IRQ_GPIO, nz_rd(TLMM_WIN(NZ_IRQ_GPIO), 0x0u),
-+		    nz_rd(TLMM_WIN(NZ_IRQ_GPIO), 0x4u), nz_gpio_get(NZ_IRQ_GPIO),
-+		    NZ_RST_GPIO, nz_rd(TLMM_WIN(NZ_RST_GPIO), 0x0u),
-+		    nz_rd(TLMM_WIN(NZ_RST_GPIO), 0x4u));
++		/* Only with nezha_touch_gpio=1: the pins are opt-in, so the windows are
++		 * normally NULL and reading them is a fault, not a diagnosis. */
++		if (nz.tlmm && nz.tlmm_rst) {
++			printf("PANDORA NEZHA TOUCH: tlmm gpio %u cfg %#x io %#x level %d; gpio %u cfg %#x io %#x\n",
++			    NZ_IRQ_GPIO, nz_rd(TLMM_WIN(NZ_IRQ_GPIO), 0x0u),
++			    nz_rd(TLMM_WIN(NZ_IRQ_GPIO), 0x4u), nz_gpio_get(NZ_IRQ_GPIO),
++			    NZ_RST_GPIO, nz_rd(TLMM_WIN(NZ_RST_GPIO), 0x0u),
++			    nz_rd(TLMM_WIN(NZ_RST_GPIO), 0x4u));
++		} else {
++			printf("PANDORA NEZHA TOUCH: tlmm windows not mapped (gpio=0), pins not dumped\n");
++		}
 +	}
 +
 +	if (kernel_thread_start_priority(nz_thread, NULL, 80 /* PRIORITY */, &thread) ==
