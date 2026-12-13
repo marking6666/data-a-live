@@ -1,0 +1,154 @@
+TOUCH: keep the raw 0x11 payloads of the first touch reports (patch 0341).
+
+The 17 Ultra panel decodes every object with y == 0, which floods sweet_hid_touch with
+phantom fingers ("touch 0/1 down at 495,0 edge" repeated, ~14k events in 280 s). The
+report config the IC hands out is the same as the 17 Pro's, so the bit layout is
+decoded wrongly for this panel: dump the first ten 0x11 payloads in hex plus the
+decoded status/x/y so the offsets can be recomputed against the config.
+
+--- a/bsd/dev/pandora_touch.c
++++ b/bsd/dev/pandora_touch.c
+@@ -134,6 +134,7 @@
+ #define CMD_APP_INFO     0x20u
+ #define CMD_GET_TOUCH_CONFIG 0x25u
+ #define PT_MSG_MAX       4000u
++#define PT_THP_CELLS     4096u         /* 64 x 64 cells is far above any panel's grid */
+ 
+ static struct {
+ 	vm_offset_t gcc, se, tlmm;
+@@ -147,6 +148,15 @@
+ 	bool thp;                              /* bit 3: fingers from THP frames too */
+ 	unsigned rows, cols;                   /* THP image: 16 x 35 */
+ 	unsigned thp_thr, thp_swap, thp_flip, thp_logs;
++	/* This panel's idle THP frame sits at ~6000 counts per cell (the 17 Pro's at ~0), so an
++	 * absolute threshold finds "peaks" everywhere and floods the HID services. Average the
++	 * first frames into a per-cell baseline and threshold the difference instead. */
++	bool thp_abs;                          /* pandora_thp_abs=1: keep the absolute compare */
++	unsigned thp_cal, thp_cal_n;           /* pandora_thp_cal, frames wanted / seen */
++	bool thp_base_ready;
++	unsigned thp_noise_logs;
++	int32_t thp_sum[PT_THP_CELLS];
++	int16_t thp_base[PT_THP_CELLS];
+ 	uint64_t last_ic_touch;                /* last 0x11 report with a finger */
+ 	uint8_t msg[PT_MSG_MAX];
+ 	unsigned msg_len;
+@@ -1052,6 +1062,15 @@
+ 	pt.reports++;
+ 	if (code == TC_TOUCH) {
+ 		pt.touch_reports++;
++		/* The 17 Ultra panel's 0x11 payloads decode to y == 0 on every object, which floods
++		 * the HID services with phantom fingers; keep the raw bytes of the first few so the
++		 * bit layout can be checked against GET_TOUCH_REPORT_CONFIG. */
++		if (pt.touch_reports <= 10) {
++			printf("PANDORA TOUCH: 0x11 #%u, %u bytes\n", pt.touch_reports, pt.msg_len);
++			for (unsigned o = 0; o < pt.msg_len; o += 32) {
++				tc_hex("0x11", pt.msg + o, pt.msg_len - o < 32 ? pt.msg_len - o : 32);
++			}
++		}
+ 		tc_touch_report(pt.msg, pt.msg_len);
+ 		return;
+ 	}
+@@ -1399,6 +1418,11 @@
+ 	;
+ 	uint32_t mask = 0;
+ 	int px[PT_MAX], py[PT_MAX];
++	if (pt.touch_reports <= 10) {
++		printf("PANDORA TOUCH: decoded: status %u %u %u, x %u %u %u, y %u %u %u, active %u\n",
++		    status[0], status[1], status[2], xs[0], xs[1], xs[2],
++		    ys[0], ys[1], ys[2], active_objects);
++	}
+ 	for (unsigned id = 0; id < PT_MAX; id++) {
+ 		/* finger, glove, stylus, eraser, small object */
+ 		if (status[id] < 1 || status[id] > 5) {
+@@ -1428,15 +1452,57 @@
+ tc_thp_frame(const uint8_t *f, unsigned n)
+ {
+ 	unsigned rows = pt.rows, cols = pt.cols, cells = rows * cols;
+-	if (rows == 0 || cols == 0 || n < 64 + 2 * cells) {
++	if (rows == 0 || cols == 0 || cells > PT_THP_CELLS || n < 64 + 2 * cells) {
+ 		return;
+ 	}
+ 	const uint8_t *d = f + 64;
+ #define THP(r, c) ((int)(int16_t)(d[2 * ((r) * cols + (c))] | (d[2 * ((r) * cols + (c)) + 1] << 8)))
++	/* Everything below works on the difference to the panel's own idle frame unless
++	 * pandora_thp_abs=1. */
++#define THPD(r, c) (THP((r), (c)) - (pt.thp_abs ? 0 : (int)pt.thp_base[(r) * cols + (c)]))
++
++	if (!pt.thp_abs && !pt.thp_base_ready) {
++		unsigned want = pt.thp_cal ? pt.thp_cal : 8;
++		for (unsigned i = 0; i < cells; i++) {
++			pt.thp_sum[i] += THP(i / cols, i % cols);
++		}
++		if (++pt.thp_cal_n < want) {
++			return;
++		}
++		int lo = 0x7fffffff, hi = -0x7fffffff;
++		for (unsigned i = 0; i < cells; i++) {
++			pt.thp_base[i] = (int16_t)(pt.thp_sum[i] / (int32_t)want);
++			if (pt.thp_base[i] < lo) {
++				lo = pt.thp_base[i];
++			}
++			if (pt.thp_base[i] > hi) {
++				hi = pt.thp_base[i];
++			}
++		}
++		pt.thp_base_ready = true;
++		printf("PANDORA TOUCH: THP baseline from %u frames, %u cells (%ux%u), min %d max %d\n",
++		    want, cells, rows, cols, lo, hi);
++		return;
++	}
++	if (!pt.thp_abs && pt.thp_noise_logs < 8) {
++		int lo = 0x7fffffff, hi = -0x7fffffff;
++		for (unsigned i = 0; i < cells; i++) {
++			int dv = THPD(i / cols, i % cols);
++			if (dv < lo) {
++				lo = dv;
++			}
++			if (dv > hi) {
++				hi = dv;
++			}
++		}
++		pt.thp_noise_logs++;
++		printf("PANDORA TOUCH: THP delta frame %u: min %d max %d (threshold %u)\n",
++		    pt.thp_noise_logs, lo, hi, pt.thp_thr);
++	}
+ 	int thr = (int)pt.thp_thr, found = 0, fx[PT_MAX], fy[PT_MAX], fv[PT_MAX];
+ 	for (unsigned r = 0; r < rows && found < (int)PT_MAX; r++) {
+ 		for (unsigned c = 0; c < cols && found < (int)PT_MAX; c++) {
+-			int v = THP(r, c);
++			int v = THPD(r, c);
+ 			if (v < thr) {
+ 				continue;
+ 			}
+@@ -1448,7 +1514,7 @@
+ 					if (rr < 0 || cc < 0 || rr >= (int)rows || cc >= (int)cols) {
+ 						continue;
+ 					}
+-					int w = THP(rr, cc);
++					int w = THPD(rr, cc);
+ 					/* ties: the first cell in scan order is the peak */
+ 					if (w > v || (w == v && (dr < 0 || (dr == 0 && dc < 0)))) {
+ 						peak = false;
+@@ -1485,6 +1551,7 @@
+ 		}
+ 	}
+ #undef THP
++#undef THPD
+ 	if (pt.thp_logs < 40 && (found || pt.active)) {
+ 		pt.thp_logs++;
+ 	}
+@@ -1569,6 +1636,14 @@
+ 	(void)PE_parse_boot_argn("pandora_thp_thr", &pt.thp_thr, sizeof(pt.thp_thr));
+ 	(void)PE_parse_boot_argn("pandora_thp_swap", &pt.thp_swap, sizeof(pt.thp_swap));
+ 	(void)PE_parse_boot_argn("pandora_thp_flip", &pt.thp_flip, sizeof(pt.thp_flip));
++	{
++		uint32_t abs = 0, cal = 0;
++
++		(void)PE_parse_boot_argn("pandora_thp_abs", &abs, sizeof(abs));
++		(void)PE_parse_boot_argn("pandora_thp_cal", &cal, sizeof(cal));
++		pt.thp_abs = abs != 0;
++		pt.thp_cal = cal;
++	}
+ 	printf("PANDORA TOUCH: pandora_touch=%#x, starting in %u s\n", mask, delay_s);
+ 	pt_sleep(delay_s * 1000u);
+ 	pt.gcc = ml_io_map(PT_GCC_PA, 0x1f0000);
