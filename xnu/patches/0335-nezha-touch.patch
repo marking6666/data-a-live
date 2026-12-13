@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1593 @@
+@@ -0,0 +1,1595 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -1478,6 +1478,20 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +		printf("PANDORA NEZHA TOUCH: bring-up in %u ms\n", nz.delay_ms);
 +		nz_sleep_us((uint64_t)nz.delay_ms * 1000u);
 +	}
++	nz.se = ml_io_map(NZ_SE_PA, NZ_SE_SIZE);
++	nz.tlmm = ml_io_map(NZ_TLMM_PA, NZ_TLMM_SIZE);
++	nz.gcc = ml_io_map(NZ_GCC_PA, 0x200000);
++	if (!nz.se || !nz.tlmm || !nz.gcc) {
++		printf("PANDORA NEZHA TOUCH: MMIO map failed (se %#lx tlmm %#lx gcc %#lx)\n",
++		    nz.se, nz.tlmm, nz.gcc);
++		return;
++	}
++	printf("PANDORA NEZHA TOUCH: SE at %#lx, TLMM at %#lx, irq gpio %u, reset gpio %u\n",
++	    nz.se, nz.tlmm, NZ_IRQ_GPIO, NZ_RST_GPIO);
++	if (nz_clocks()) {
++		printf("PANDORA NEZHA TOUCH: SE clocks are not up, not touching the block\n");
++		return;
++	}
 +	if (nz_bringup()) {
 +		return;
 +	}
@@ -1571,21 +1585,9 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	nz.poll_us = poll ? (poll < NZ_POLL_MIN_US ? NZ_POLL_MIN_US :
 +	    (poll > NZ_POLL_MAX_US ? NZ_POLL_MAX_US : poll)) : 4000;
 +
-+	nz.se = ml_io_map(NZ_SE_PA, NZ_SE_SIZE);
-+	nz.tlmm = ml_io_map(NZ_TLMM_PA, NZ_TLMM_SIZE);
-+	nz.gcc = ml_io_map(NZ_GCC_PA, 0x200000);
-+	if (!nz.se || !nz.tlmm || !nz.gcc) {
-+		printf("PANDORA NEZHA TOUCH: MMIO map failed (se %#lx tlmm %#lx gcc %#lx)\n",
-+		    nz.se, nz.tlmm, nz.gcc);
-+		return;
-+	}
-+	printf("PANDORA NEZHA TOUCH: SE at %#lx, TLMM at %#lx, irq gpio %u, reset gpio %u\n",
-+	    nz.se, nz.tlmm, NZ_IRQ_GPIO, NZ_RST_GPIO);
-+
-+	if (nz_clocks()) {
-+		printf("PANDORA NEZHA TOUCH: SE clocks are not up, not touching the block\n");
-+		return;
-+	}
++	/* The mappings and the GCC vote are done in the thread, after the delay: mapping device
++	 * windows here made the GPU's 416 KB allocation fail with KERN_NO_SPACE (no touch thread
++	 * activity needed to see it). */
 +
 +	if (dump) {
 +		nz_dump("se", nz.se, 0, 0x100);          /* status, clk, if_disable, fw rev   */
