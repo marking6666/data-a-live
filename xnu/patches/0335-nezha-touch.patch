@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1684 @@
+@@ -0,0 +1,1704 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -523,14 +523,34 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +}
 +
 +/* The QUP's stream IDs from the device tree (iommus = <&apps_smmu 0x523 0>, and 0x536 for
-+ * the neighbouring SE block). Translation is not what we need — our DMA page is physically
-+ * contiguous below 36 bits — so the streams are set to bypass; copying UFS's S2CR gave 0,
-+ * which is TYPE fault and faults the SE's first access. */
++ * the neighbouring SE block).
++ *
++ * 2026-12-14: bypass (TYPE 2, S2CR 0x20000) is what made the first submission hang — the
++ * channel 1 doorbell returned, the channel 0 doorbell (the TX TRE chain, the first one that
++ * makes the GSI touch memory) never did. pandora_touch.c on this same QUP hands the streams
++ * the *UFS* stream's S2CR instead (a working translation context, printed as "as UFS"), and
++ * its transfer goes through. Same value here. */
 +static int
 +nz_smmu_setup(void)
 +{
 +	static const uint16_t sid[] = {0x536, 0x523};
-+	uint32_t nsmr = nz_rd(nz.smmu, 0x20) & 0xff;
++	uint32_t nsmr = nz_rd(nz.smmu, 0x20) & 0xff, s2cr = 0;
++	int have_ufs = 0;
++
++	for (unsigned i = 0; i < nsmr; i++) {
++		uint32_t smr = nz_rd(nz.smmu, 0x800 + 4 * i);
++
++		if ((smr & 0x80000000u) && ((0x60u ^ smr) & ~(smr >> 16) & 0x7fff) == 0) {
++			s2cr = nz_rd(nz.smmu, 0xc00 + 4 * i);
++			have_ufs = 1;
++			break;
++		}
++	}
++	if (!have_ufs || ((s2cr >> 16) & 3) != 0) {
++		printf("PANDORA NEZHA TOUCH: no UFS stream to copy (s2cr %#x), falling back to "
++		    "bypass\n", s2cr);
++		s2cr = 0x00010000u;
++	}
 +
 +	for (unsigned j = 0; j < 2; j++) {
 +		unsigned freei = ~0u, i;
@@ -556,9 +576,9 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +		if (freei == ~0u) {
 +			return ENOSPC;
 +		}
-+		nz_wr(nz.smmu, 0xc00 + 4 * freei, 0x00010000u);   /* TYPE = bypass */
++		nz_wr(nz.smmu, 0xc00 + 4 * freei, s2cr);
 +		nz_wr(nz.smmu, 0x800 + 4 * freei, 0x80000000u | sid[j]);
-+		printf("PANDORA NEZHA TOUCH: SMR %u = sid %#x -> S2CR %#x (bypass)\n", freei, sid[j],
++		printf("PANDORA NEZHA TOUCH: SMR %u = sid %#x -> S2CR %#x (as UFS)\n", freei, sid[j],
 +		    nz_rd(nz.smmu, 0xc00 + 4 * freei));
 +	}
 +	return 0;
