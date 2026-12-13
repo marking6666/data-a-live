@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1595 @@
+@@ -0,0 +1,1627 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -211,7 +211,9 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +struct nz_touch {
 +	vm_offset_t se;              /* SE block              */
 +	vm_offset_t tlmm;            /* TLMM                  */
-+	vm_offset_t gcc;             /* GCC: SE branch clocks */
++	vm_offset_t gcc;             /* GCC vote window        */
++	vm_offset_t gcc_br;          /* GCC branch clocks      */
++	vm_offset_t gcc_s0;          /* GCC SE0 RCG            */
 +	int       enabled;
 +	int       irq_mode;
 +	int       nohid;
@@ -332,11 +334,13 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +#define NZ_GCC_CORE2X    0x23564u
 +#define NZ_GCC_S0        0xa9004u
 +#define NZ_GCC_S0_RCG    0xa9014u        /* CMD; CFG +4, DFSR +0x14, PERF_DFSR(l) +0x1c+4l */
++static uint32_t nz_gcc_rd(uint32_t off);
++static void nz_gcc_wr(uint32_t off, uint32_t value);
 +
 +static int
 +nz_branch_on(uint32_t cbcr)
 +{
-+	return !(nz_rd(nz.gcc, cbcr) & 0x80000000u);
++	return !(nz_gcc_rd(cbcr) & 0x80000000u);
 +}
 +
 +static void
@@ -346,10 +350,10 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +
 +	printf("PANDORA NEZHA TOUCH: gcc %s: vote %#x m_ahb %#x s_ahb %#x core %#x core2x %#x "
 +	    "s0 %#x rcg %#x cfg %#x dfsr %#x\n", when,
-+	    nz_rd(nz.gcc, NZ_GCC_VOTE), nz_rd(nz.gcc, NZ_GCC_M_AHB),
-+	    nz_rd(nz.gcc, NZ_GCC_S_AHB), nz_rd(nz.gcc, NZ_GCC_CORE),
-+	    nz_rd(nz.gcc, NZ_GCC_CORE2X), nz_rd(nz.gcc, NZ_GCC_S0),
-+	    nz_rd(nz.gcc, r), nz_rd(nz.gcc, r + 4), nz_rd(nz.gcc, r + 0x14));
++	    nz_gcc_rd(NZ_GCC_VOTE), nz_gcc_rd(NZ_GCC_M_AHB),
++	    nz_gcc_rd(NZ_GCC_S_AHB), nz_gcc_rd(NZ_GCC_CORE),
++	    nz_gcc_rd(NZ_GCC_CORE2X), nz_gcc_rd(NZ_GCC_S0),
++	    nz_gcc_rd(r), nz_gcc_rd(r + 4), nz_gcc_rd(r + 0x14));
 +}
 +
 +static int
@@ -361,13 +365,13 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	if (nz.noclk) {
 +		/* Read-only: the vote below rewrites gpll0_vote, which the GPU probe depends on. */
 +		printf("PANDORA NEZHA TOUCH: clocks read-only: vote %#x m_ahb %#x s_ahb %#x "
-+		    "core %#x core2x %#x s0 %#x\n", nz_rd(nz.gcc, NZ_GCC_VOTE),
-+		    nz_rd(nz.gcc, NZ_GCC_M_AHB), nz_rd(nz.gcc, NZ_GCC_S_AHB),
-+		    nz_rd(nz.gcc, NZ_GCC_CORE), nz_rd(nz.gcc, NZ_GCC_CORE2X),
-+		    nz_rd(nz.gcc, NZ_GCC_S0));
++		    "core %#x core2x %#x s0 %#x\n", nz_gcc_rd(NZ_GCC_VOTE),
++		    nz_gcc_rd(NZ_GCC_M_AHB), nz_gcc_rd(NZ_GCC_S_AHB),
++		    nz_gcc_rd(NZ_GCC_CORE), nz_gcc_rd(NZ_GCC_CORE2X),
++		    nz_gcc_rd(NZ_GCC_S0));
 +		return 0;
 +	}
-+	nz_wr(nz.gcc, NZ_GCC_VOTE, nz_rd(nz.gcc, NZ_GCC_VOTE) | NZ_GCC_VOTE_BITS);
++	nz_gcc_wr(NZ_GCC_VOTE, nz_gcc_rd(NZ_GCC_VOTE) | NZ_GCC_VOTE_BITS);
 +	for (unsigned i = 0; i < 4; i++) {
 +		for (unsigned t = 0; t < 10000 && !nz_branch_on(branches[i]); t++) {
 +			nz_sleep_us(1000);
@@ -382,17 +386,17 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +		uint32_t cmd;
 +
 +		/* SE source: XO undivided. With DFS the SE picks a level itself. */
-+		if (nz_rd(nz.gcc, r + 0x14) & 1u) {
++		if (nz_gcc_rd(r + 0x14) & 1u) {
 +			printf("PANDORA NEZHA TOUCH: SE clock uses DFS\n");
 +		} else {
-+			uint32_t cfg = (nz_rd(nz.gcc, r + 4) & ~(0x371fu | (1u << 20))) | 1u;
++			uint32_t cfg = (nz_gcc_rd(r + 4) & ~(0x371fu | (1u << 20))) | 1u;
 +
-+			nz_wr(nz.gcc, r + 4, cfg);
-+			nz_wr(nz.gcc, r, nz_rd(nz.gcc, r) | 1u);
-+			cmd = nz_rd(nz.gcc, r);
++			nz_gcc_wr(r + 4, cfg);
++			nz_gcc_wr(r, nz_gcc_rd(r) | 1u);
++			cmd = nz_gcc_rd(r);
 +			for (unsigned t = 0; t < 5000 && (cmd & 1u); t++) {
 +				nz_sleep_us(1000);
-+				cmd = nz_rd(nz.gcc, r);
++				cmd = nz_gcc_rd(r);
 +			}
 +			if (cmd & 1u) {
 +				nz_clock_dump("RCG update timeout");
@@ -405,6 +409,32 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +}
 +
 +/* ---- register dump: the authority for the table above ---- */
++
++/* GCC is 2 MiB wide and mapping all of it fails once the kernel map is busy, so the driver maps
++ * the three windows it reads and this picks the one an offset falls in. */
++static uint32_t
++nz_gcc_rd(uint32_t off)
++{
++	if (off >= 0xa8000u) {
++		return nz_rd(nz.gcc_s0, off - 0xa8000u);
++	}
++	if (off >= 0x50000u) {
++		return nz_gcc_rd(off - 0x50000u);
++	}
++	return nz_rd(nz.gcc_br, off - 0x20000u);
++}
++
++static void
++nz_gcc_wr(uint32_t off, uint32_t value)
++{
++	if (off >= 0xa8000u) {
++		nz_wr(nz.gcc_s0, off - 0xa8000u, value);
++	} else if (off >= 0x50000u) {
++		nz_gcc_wr(off - 0x50000u, value);
++	} else {
++		nz_wr(nz.gcc_br, off - 0x20000u, value);
++	}
++}
 +
 +static void
 +nz_dump(const char *what, vm_offset_t base, uint32_t from, uint32_t to)
@@ -761,7 +791,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +{
 +	uint32_t hw = nz_rd(nz.se, SE_HW_PARAM_0);
 +
-+	nz.level = (nz_rd(nz.gcc, NZ_GCC_S0_RCG + 0x14) & 1u) ? 0 : 0;
++	nz.level = (nz_gcc_rd(NZ_GCC_S0_RCG + 0x14) & 1u) ? 0 : 0;
 +	NZ_STEP("PANDORA NEZHA TOUCH: gpi a: se dma mode\n");
 +	if (nz_se_dma_mode()) {
 +		return EIO;
@@ -1480,10 +1510,12 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	}
 +	nz.se = ml_io_map(NZ_SE_PA, NZ_SE_SIZE);
 +	nz.tlmm = ml_io_map(NZ_TLMM_PA, NZ_TLMM_SIZE);
-+	nz.gcc = ml_io_map(NZ_GCC_PA, 0x200000);
-+	if (!nz.se || !nz.tlmm || !nz.gcc) {
-+		printf("PANDORA NEZHA TOUCH: MMIO map failed (se %#lx tlmm %#lx gcc %#lx)\n",
-+		    nz.se, nz.tlmm, nz.gcc);
++	nz.gcc = ml_io_map(NZ_GCC_PA + 0x50000u, 0x10000u);
++	nz.gcc_br = ml_io_map(NZ_GCC_PA + 0x20000u, 0x10000u);
++	nz.gcc_s0 = ml_io_map(NZ_GCC_PA + 0xa8000u, 0x10000u);
++	if (!nz.se || !nz.tlmm || !nz.gcc || !nz.gcc_br || !nz.gcc_s0) {
++		printf("PANDORA NEZHA TOUCH: MMIO map failed (se %#lx tlmm %#lx gcc %#lx/%#lx/%#lx)\n",
++		    nz.se, nz.tlmm, nz.gcc, nz.gcc_br, nz.gcc_s0);
 +		return;
 +	}
 +	printf("PANDORA NEZHA TOUCH: SE at %#lx, TLMM at %#lx, irq gpio %u, reset gpio %u\n",
