@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1648 @@
+@@ -0,0 +1,1655 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -1514,10 +1514,12 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +		printf("PANDORA NEZHA TOUCH: bring-up in %u ms\n", nz.delay_ms);
 +		nz_sleep_us((uint64_t)nz.delay_ms * 1000u);
 +	}
-+	nz.se = ml_io_map(NZ_SE_PA, NZ_SE_SIZE);
-+	/* Only the SE window: the loader leaves its branch clocks on and the two pins configured,
-+	 * and mapping GCC or TLMM from here either starved the GPU's allocation (early) or failed
-+	 * outright (late). The extras are opt-in for diagnosis. */
++	if (!nz.se) {
++		nz.se = ml_io_map(NZ_SE_PA, NZ_SE_SIZE);
++	}
++	/* Only the SE window here: the loader leaves its branch clocks on and the two pins
++	 * configured, and mapping GCC or TLMM starved the GPU's allocation or failed outright.
++	 * The extras are opt-in for diagnosis. */
 +	if (nz.gcc_want) {
 +		nz.gcc = ml_io_map(NZ_GCC_PA + 0x50000u, 0x60000u);
 +		nz.gcc_br = ml_io_map(NZ_GCC_PA + 0x20000u, 0x10000u);
@@ -1638,9 +1640,14 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	nz.poll_us = poll ? (poll < NZ_POLL_MIN_US ? NZ_POLL_MIN_US :
 +	    (poll > NZ_POLL_MAX_US ? NZ_POLL_MAX_US : poll)) : 4000;
 +
-+	/* The mappings and the GCC vote are done in the thread, after the delay: mapping device
-+	 * windows here made the GPU's 416 KB allocation fail with KERN_NO_SPACE (no touch thread
-+	 * activity needed to see it). */
++	/* The 16 KiB SE window is mapped here: ml_io_map from the thread at 1.2 s hangs the boot,
++	 * while this one is small enough not to disturb the GPU's allocations (the 2 MiB GCC and
++	 * 4 MiB TLMM maps did). */
++	nz.se = ml_io_map(NZ_SE_PA, NZ_SE_SIZE);
++	if (!nz.se) {
++		printf("PANDORA NEZHA TOUCH: SE window did not map\n");
++		return;
++	}
 +
 +	if (dump) {
 +		nz_dump("se", nz.se, 0, 0x100);          /* status, clk, if_disable, fw rev   */
