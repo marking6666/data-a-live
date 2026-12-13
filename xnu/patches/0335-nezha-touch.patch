@@ -18,7 +18,7 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
  bsd/dev/pandora_usb.c			standard
 --- /dev/null
 +++ b/bsd/dev/nezha_touch.c
-@@ -0,0 +1,1626 @@
+@@ -0,0 +1,1645 @@
 +/*
 + * NEZHA TOUCH: Synaptics TCM over the Qualcomm SPI GENI SE on the Xiaomi 17 Ultra
 + * (nezha, SM8850). New driver: the 17 Pro's Synaptics S3910 talks TouchComm over GPI
@@ -223,6 +223,8 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +	int       nospi;
 +	int       noclk;
 +	int       flush_each;
++	int       gcc_want;
++	int       gpio_want;
 +	uint32_t  poll_us;
 +	uint32_t  clk_div;
 +	uint32_t  proto;             /* 1 = TouchComm v1 (CRC-16), 2 = v2 (CRC-6) */
@@ -1451,7 +1453,9 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +		return EIO;
 +	}
 +	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 2: gpio in\n");
-+	nz_gpio_dir_in(NZ_IRQ_GPIO);
++	if (nz.gpio_want) {
++		nz_gpio_dir_in(NZ_IRQ_GPIO);
++	}
 +	NZ_STEP("PANDORA NEZHA TOUCH: bring-up 3: reset, noreset %d\n", nz.noreset);
 +	if (!nz.noreset) {
 +		NZ_STEP("PANDORA NEZHA TOUCH: reset a: read cfg\n");
@@ -1508,18 +1512,25 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +		nz_sleep_us((uint64_t)nz.delay_ms * 1000u);
 +	}
 +	nz.se = ml_io_map(NZ_SE_PA, NZ_SE_SIZE);
-+	nz.tlmm = ml_io_map(NZ_TLMM_PA + (uint64_t)NZ_IRQ_GPIO * 0x1000u, 0x1000u);
-+	nz.tlmm_rst = ml_io_map(NZ_TLMM_PA + (uint64_t)NZ_RST_GPIO * 0x1000u, 0x1000u);
-+	nz.gcc = ml_io_map(NZ_GCC_PA + 0x50000u, 0x60000u);
-+	nz.gcc_br = ml_io_map(NZ_GCC_PA + 0x20000u, 0x10000u);   /* optional, for the dump */
-+	if (!nz.se || !nz.tlmm || !nz.tlmm_rst || !nz.gcc) {
++	/* Only the SE window: the loader leaves its branch clocks on and the two pins configured,
++	 * and mapping GCC or TLMM from here either starved the GPU's allocation (early) or failed
++	 * outright (late). The extras are opt-in for diagnosis. */
++	if (nz.gcc_want) {
++		nz.gcc = ml_io_map(NZ_GCC_PA + 0x50000u, 0x60000u);
++		nz.gcc_br = ml_io_map(NZ_GCC_PA + 0x20000u, 0x10000u);
++	}
++	if (nz.gpio_want) {
++		nz.tlmm = ml_io_map(NZ_TLMM_PA + (uint64_t)NZ_IRQ_GPIO * 0x1000u, 0x1000u);
++		nz.tlmm_rst = ml_io_map(NZ_TLMM_PA + (uint64_t)NZ_RST_GPIO * 0x1000u, 0x1000u);
++	}
++	if (!nz.se || (nz.gcc_want && !nz.gcc) || (nz.gpio_want && (!nz.tlmm || !nz.tlmm_rst))) {
 +		printf("PANDORA NEZHA TOUCH: MMIO map failed (se %#lx tlmm %#lx/%#lx gcc %#lx)\n",
 +		    nz.se, nz.tlmm, nz.tlmm_rst, nz.gcc);
 +		return;
 +	}
 +	printf("PANDORA NEZHA TOUCH: SE at %#lx, TLMM at %#lx, irq gpio %u, reset gpio %u\n",
 +	    nz.se, nz.tlmm, NZ_IRQ_GPIO, NZ_RST_GPIO);
-+	if (nz_clocks()) {
++	if (nz.gcc_want && nz_clocks()) {
 +		printf("PANDORA NEZHA TOUCH: SE clocks are not up, not touching the block\n");
 +		return;
 +	}
@@ -1609,6 +1620,14 @@ frames, 1200x2608 -> 1125x2436, SweetHIDTouch. Off unless nezha_touch=1.
 +
 +					(void)PE_parse_boot_argn("nezha_touch_flush", &fe, sizeof(fe));
 +					nz.flush_each = fe ? 1 : 0;
++					{
++						uint32_t g = 0, p = 0;
++
++						(void)PE_parse_boot_argn("nezha_touch_clk", &g, sizeof(g));
++						(void)PE_parse_boot_argn("nezha_touch_gpio", &p, sizeof(p));
++						nz.gcc_want = g ? 1 : 0;
++						nz.gpio_want = p ? 1 : 0;
++					}
 +				}
 +			}
 +		}
