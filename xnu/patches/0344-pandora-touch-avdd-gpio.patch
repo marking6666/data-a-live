@@ -1,0 +1,67 @@
+TOUCH: drive the panel AVDD switch on the right GPIO (patch 0344).
+
+Calibration needs numbers, not thresholds: an idle frame and a frame with a finger on it
+are compared through "THP top r,c=delta ...", printed every pandora_thp_top_ms. That
+settles both whether the panel senses at all and what pandora_thp_thr should be.
+Applies on top of 0340, 0341 and 0342.
+
+--- a/bsd/dev/pandora_touch.c
++++ b/bsd/dev/pandora_touch.c
+@@ -157,6 +157,7 @@
+ 	unsigned thp_noise_logs;
+ 	unsigned thp_top_ms;                   /* pandora_thp_top_ms: log the top cells every N ms */
+ 	uint64_t thp_top_next;
++	unsigned avdd_gpio;                    /* pandora_avdd_gpio: the panel's AVDD load switch */
+ 	int32_t thp_sum[PT_THP_CELLS];
+ 	int16_t thp_base[PT_THP_CELLS];
+ 	uint64_t last_ic_touch;                /* last 0x11 report with a finger */
+@@ -1676,6 +1677,9 @@
+ 	pt.thp = (mask & 8u) != 0;
+ 	pt.thp_thr = 200;
+ 	(void)PE_parse_boot_argn("pandora_thp_thr", &pt.thp_thr, sizeof(pt.thp_thr));
++	pt.avdd_gpio = PT_AVDD;
++	(void)PE_parse_boot_argn("pandora_avdd_gpio", &pt.avdd_gpio, sizeof(pt.avdd_gpio));
++	printf("PANDORA TOUCH: AVDD switch on GPIO %u\n", pt.avdd_gpio);
+ 	(void)PE_parse_boot_argn("pandora_thp_swap", &pt.thp_swap, sizeof(pt.thp_swap));
+ 	(void)PE_parse_boot_argn("pandora_thp_flip", &pt.thp_flip, sizeof(pt.thp_flip));
+ 	{
+@@ -1690,15 +1694,27 @@
+ 	printf("PANDORA TOUCH: pandora_touch=%#x, starting in %u s\n", mask, delay_s);
+ 	pt_sleep(delay_s * 1000u);
+ 	pt.gcc = ml_io_map(PT_GCC_PA, 0x1f0000);
+-	pt.tlmm = ml_io_map(PT_TLMM_PA, 0xa0000);
++	/* The AVDD switch is GPIO 117 on the 17 Pro but GPIO 215 on the 17 Ultra
++	 * (touch_avdd_vreg: regulator-fixed, gpio <&tlmm 0xd7 0>, enable-active-high), and
++	 * 215 * 0x1000 is past the 0xa0000 window the 17 Pro needed — so size the window
++	 * from the pin, not from a constant. */
++	{
++		vm_size_t tlmm_size = 0xa0000;
++		vm_size_t need = (vm_size_t)(pt.avdd_gpio + 1) * 0x1000u;
++
++		if (need > tlmm_size) {
++			tlmm_size = need;
++		}
++		pt.tlmm = ml_io_map(PT_TLMM_PA, tlmm_size);
++	}
+ 	pt.se = ml_io_map(PT_SE_PA, 0x4000);
+ 	if (!pt.gcc || !pt.tlmm || !pt.se) {
+ 		goto out;
+ 	}
+ 	pt_step("GCC wrapper 4 clocks", PT_GCC_PA + GCC_VOTE);
+ 	pt_clock_dump("before");
+-	pt_step("TLMM GPIO 117 (not shared)", PT_TLMM_PA + PT_GPIO(PT_AVDD));
+-	(void)pt_rd(pt.tlmm, PT_GPIO(PT_AVDD));
++	pt_step("TLMM AVDD pin", PT_TLMM_PA + PT_GPIO(pt.avdd_gpio));
++	(void)pt_rd(pt.tlmm, PT_GPIO(pt.avdd_gpio));
+ 	pt_step("TLMM GPIO 48 (trusted-touch VM list)", PT_TLMM_PA + PT_GPIO(48));
+ 	pt_pins_dump("before");
+ 	int err;
+@@ -1727,7 +1743,7 @@
+ 	for (unsigned p = 48; p <= 51; p++) {
+ 		pt_gpio(p, 1, 1, 6, -1);
+ 	}
+-	pt_gpio(PT_AVDD, 0, 0, 2, 1);
++	pt_gpio(pt.avdd_gpio, 0, 0, 2, 1);   /* AVDD load switch: 117 on the 17 Pro, 215 on the 17 Ultra */
+ 	pt_sleep(50);
+ 	if ((err = pt_ic_start())) {
+ 		printf("PANDORA TOUCH: TouchComm set-up failed %d\n", err);
